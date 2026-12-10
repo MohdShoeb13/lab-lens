@@ -16,8 +16,10 @@ class Settings(BaseSettings):
 
     llm_provider: Literal["mock", "openrouter", "openai", "gemini", "anthropic"] = "mock"
     openrouter_api_key: str = ""
-    openrouter_model: str = "google/gemma-4-31b-it:free"
-    openrouter_fallback_models: str = "google/gemma-4-26b-a4b-it:free,nvidia/nemotron-3.5-super-vl:free,openrouter/free"
+    openrouter_model: str = "nvidia/nemotron-3.5-super-vl:free"
+    openrouter_fallback_models: str = (
+        "google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,recursive/flint-v1.1:free,openrouter/free"
+    )
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     gemini_api_key: str = ""

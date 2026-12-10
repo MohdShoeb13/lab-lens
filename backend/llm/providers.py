@@ -240,14 +240,14 @@ class AnthropicProvider(_BaseHTTPProvider):
 
 
 class OpenRouterProvider(_BaseHTTPProvider):
-    """OpenRouter OpenAI-compatible adapter with ordered free-model fallback on 429/5xx."""
+    """OpenRouter OpenAI-compatible adapter with ordered free-model fallback on 429/5xx/timeouts."""
 
     name = "openrouter"
 
     def __init__(
         self,
         api_key: str,
-        model: str = "google/gemma-4-31b-it:free",
+        model: str = "nvidia/nemotron-3.5-super-vl:free",
         fallback_models: list[str] | None = None,
     ) -> None:
         if not api_key:
@@ -256,10 +256,23 @@ class OpenRouterProvider(_BaseHTTPProvider):
         self.model = model
         self._candidates = [model] + [m for m in (fallback_models or []) if m and m != model]
 
+    def _post_openrouter(self, payload: dict) -> httpx.Response:
+        return httpx.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://github.com/lablens",
+                "X-Title": "LabLens",
+            },
+            json=payload,
+            timeout=90.0,
+        )
+
     def _call_json(self, system_prompt: str, user_prompt: str) -> tuple[str, int, int]:
         last_err = ""
         for candidate in self._candidates:
-            payload = {
+            payload: dict = {
                 "model": candidate,
                 "temperature": 0.0,
                 "response_format": {"type": "json_object"},
@@ -268,31 +281,25 @@ class OpenRouterProvider(_BaseHTTPProvider):
                     {"role": "user", "content": user_prompt},
                 ],
             }
-            resp = httpx.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                    "HTTP-Referer": "https://github.com/lablens",
-                    "X-Title": "LabLens",
-                },
-                json=payload,
-                timeout=60.0,
-            )
-            # If a model rejects response_format, retry once without it
-            if resp.status_code == 400 and "response_format" in resp.text.lower():
+            # Disable extended reasoning on hybrid reasoning models for fast deterministic JSON
+            if "nemotron" in candidate.lower():
+                payload["reasoning"] = {"enabled": False}
+
+            try:
+                resp = self._post_openrouter(payload)
+            except httpx.TimeoutException as exc:
+                last_err = f"{candidate} -> timeout: {exc}"
+                continue
+
+            # If a model rejects optional parameters (response_format or reasoning), retry once without them
+            if resp.status_code == 400 and any(k in resp.text.lower() for k in ("response_format", "reasoning")):
                 payload.pop("response_format", None)
-                resp = httpx.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                        "HTTP-Referer": "https://github.com/lablens",
-                        "X-Title": "LabLens",
-                    },
-                    json=payload,
-                    timeout=60.0,
-                )
+                payload.pop("reasoning", None)
+                try:
+                    resp = self._post_openrouter(payload)
+                except httpx.TimeoutException as exc:
+                    last_err = f"{candidate} -> timeout after param strip: {exc}"
+                    continue
 
             if resp.status_code in {404, 429, 502, 503, 504}:
                 last_err = f"{candidate} -> HTTP {resp.status_code}: {resp.text[:200]}"

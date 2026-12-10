@@ -24,7 +24,7 @@ LabLens draws a strict boundary between **probabilistic LLM tasks** (layout-agno
 ```text
 PDF Upload ──► pdfplumber (fails closed on scanned/corrupt PDF -> HTTP 422)
            ──► Deterministic Pre-LLM PII Scrubber (strips Name, Phone, Email, DOB, Doctor, Accession)
-           ──► Thin LLM Adapter (OpenAI | Gemini | Anthropic | zero-key Mock)
+           ──► Thin LLM Adapter (OpenRouter | OpenAI | Gemini | Anthropic | zero-key Mock)
                  └─ Strict Pydantic v2 schema + verbatim PDF evidence_snippet + confidence
            ──► Deterministic Verifier & Normalizer (ZERO LLM)
                  ├─ Canonical Assay Registry + Anti-Collision Rules (Free T3 != Total T3; "T3" -> HITL)
@@ -76,21 +76,22 @@ Open **http://localhost:5173**:
 4. Open **Doctor-Prep & Q&A** to run the 1-Click Brief and the 3 guardrail demo prompts (interval drift, 2026 B12 abstention, non-diagnostic refusal).
 5. Inspect **System Health** for live latencies, token usage, PII redaction counts, and fail-closed telemetry.
 
-### Using a Live LLM Provider (OpenAI / Gemini / Anthropic)
-Copy `.env.example` to `.env` and set your preferred provider:
+### Using a Live LLM Provider (OpenRouter Free Tier / OpenAI / Gemini / Anthropic)
+Copy `.env.example` to `.env` and set your preferred provider. LabLens includes an **OpenRouter** adapter with ordered free-model fallback on `429`/`5xx`/timeouts:
 ```env
-LLM_PROVIDER=openai
-OPENAI_API_KEY=sk-...
-OPENAI_MODEL=gpt-4o-mini
+LLM_PROVIDER=openrouter
+OPENROUTER_API_KEY=sk-or-v1-...
+OPENROUTER_MODEL=nvidia/nemotron-3.5-super-vl:free
+OPENROUTER_FALLBACK_MODELS=google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,recursive/flint-v1.1:free,openrouter/free
 ```
-*(Also supports `LLM_PROVIDER=gemini` with `GEMINI_API_KEY` and `LLM_PROVIDER=anthropic` with `ANTHROPIC_API_KEY`.)*
+*(Also supports `LLM_PROVIDER=openai` with `OPENAI_API_KEY`, `LLM_PROVIDER=gemini` with `GEMINI_API_KEY`, and `LLM_PROVIDER=anthropic` with `ANTHROPIC_API_KEY`.)*
 
 ---
 
 ## Verification: Unit Tests & Golden Eval Harness
 
 ```powershell
-# Run fast unit + API integration suite (7 tests, ~1.5s, zero API keys)
+# Run fast unit + provider + API integration suite (11 tests, ~1s, zero API keys)
 .\.venv\Scripts\python -m pytest -v
 
 # Run 12-case Golden Evaluation Harness and regenerate evals/latest_report.md
