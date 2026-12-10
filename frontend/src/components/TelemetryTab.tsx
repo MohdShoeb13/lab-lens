@@ -59,7 +59,7 @@ export const TelemetryTab: React.FC<Props> = ({ telemetry }) => {
               {s.icon && <span className="text-[var(--cap-deep)]">{s.icon}</span>}
               {s.label}
             </div>
-            <div className={`text-[40px] font-extrabold tracking-[-0.04em] leading-none mt-2.5 ${s.tone}`}>
+            <div className={`readout text-[42px] mt-2.5 ${s.tone}`}>
               {s.value}
             </div>
           </div>

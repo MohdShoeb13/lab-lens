@@ -145,7 +145,7 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
             } ${i === kpis.length - 1 && kpis.length % 2 === 1 ? "col-span-2 lg:col-span-1" : ""} border-line`}
           >
             <div className="h-sub">{k.label}</div>
-            <div className={`text-[44px] font-extrabold tracking-[-0.04em] leading-none mt-2 ${k.tone}`}>{k.value}</div>
+            <div className={`readout text-[46px] mt-2 ${k.tone}`}>{k.value}</div>
             <div className="text-[12.5px] text-ink-2 mt-2">{k.sub}</div>
           </div>
         ))}
@@ -293,10 +293,23 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                   <div className="h-72 w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <ComposedChart data={bandData} margin={{ top: 12, right: 18, left: -6, bottom: 4 }}>
-                        <CartesianGrid stroke={CHART.grid} vertical={false} />
+                        <defs>
+                          {/* Hatched band for the range printed on each report */}
+                          <pattern
+                            id="range-hatch"
+                            width="7"
+                            height="7"
+                            patternUnits="userSpaceOnUse"
+                            patternTransform="rotate(45)"
+                          >
+                            <rect width="7" height="7" fill="#aed6e2" fillOpacity="0.3" />
+                            <line x1="0" y1="0" x2="0" y2="7" stroke={CHART.band} strokeOpacity="0.45" strokeWidth="2" />
+                          </pattern>
+                        </defs>
+                        <CartesianGrid stroke={CHART.grid} vertical={false} strokeDasharray="2 6" />
                         <XAxis
                           dataKey="date"
-                          tick={{ fontSize: 12, fill: CHART.tick, fontWeight: 600 }}
+                          tick={{ fontSize: 12, fill: CHART.tick, fontWeight: 500 }}
                           axisLine={{ stroke: CHART.grid }}
                           tickLine={false}
                           tickMargin={8}
@@ -311,11 +324,11 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                           contentStyle={{
                             fontSize: "13px",
                             borderRadius: "14px",
-                            border: "1px solid rgba(27,21,48,0.12)",
-                            boxShadow: "none",
+                            border: "1px solid rgba(56,56,66,0.1)",
+                            boxShadow: "0 10px 24px -12px rgba(53,93,128,0.35)",
                             fontFamily: "inherit",
                           }}
-                          labelStyle={{ fontWeight: 700, color: "#1b1530" }}
+                          labelStyle={{ fontWeight: 600, color: "#383842" }}
                         />
                         {hasBand && (
                           <Area
@@ -323,8 +336,8 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                             dataKey="band"
                             name="Report reference range"
                             stroke="none"
-                            fill={CHART.band}
-                            fillOpacity={0.13}
+                            fill="url(#range-hatch)"
+                            fillOpacity={1}
                             connectNulls={false}
                             activeDot={false}
                           />
@@ -354,7 +367,7 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                           dataKey="value"
                           name={`Value (${activeSeries.canonical_unit})`}
                           stroke={CHART.value}
-                          strokeWidth={3}
+                          strokeWidth={2.5}
                           animationDuration={900}
                           dot={(p: { cx?: number; cy?: number; index?: number; payload?: { flag: string } }) => (
                             <circle
@@ -372,13 +385,19 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                       </ComposedChart>
                     </ResponsiveContainer>
                   </div>
-                  <div className="mt-3 flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-[12.5px] text-ink-2 font-semibold">
+                  <div className="mt-3 flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-[12.5px] text-ink-2">
                     <span className="flex items-center gap-1.5">
                       <span className="w-5 h-[3px] rounded-full" style={{ background: CHART.value }} /> Your value
                     </span>
                     {hasBand ? (
                       <span className="flex items-center gap-1.5">
-                        <span className="w-5 h-3 rounded-[4px]" style={{ background: CHART.band, opacity: 0.25 }} />{" "}
+                        <span
+                          className="w-5 h-3 rounded-[4px]"
+                          style={{
+                            background:
+                              "repeating-linear-gradient(-45deg, rgb(97 154 191 / 0.5) 0 2px, rgb(174 214 226 / 0.35) 2px 5px)",
+                          }}
+                        />{" "}
                         Range printed on each report
                       </span>
                     ) : (
