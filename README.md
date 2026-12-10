@@ -51,6 +51,8 @@ LabLens defaults to `LLM_PROVIDER=mock`, a deterministic table-parsing & grounde
 
 ### 1. Backend (Python 3.11+)
 ```powershell
+git clone https://github.com/MohdShoeb13/lab-lens.git
+cd lab-lens
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 

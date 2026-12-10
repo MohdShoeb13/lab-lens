@@ -262,7 +262,7 @@ class OpenRouterProvider(_BaseHTTPProvider):
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
-                "HTTP-Referer": "https://github.com/lablens",
+                "HTTP-Referer": "https://github.com/MohdShoeb13/lab-lens",
                 "X-Title": "LabLens",
             },
             json=payload,
