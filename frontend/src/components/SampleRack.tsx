@@ -59,7 +59,11 @@ export const SampleRack: React.FC<Props> = ({ snapshot, compact }) => {
   const empty = samples.length === 0;
 
   return (
-    <div className="relative" aria-label={empty ? "Sample rack: no reports yet" : `Sample rack: ${samples.length} report dates`}>
+    <div
+      className="relative"
+      role="img"
+      aria-label={empty ? "Sample rack: no reports yet" : `Sample rack: ${samples.length} report dates`}
+    >
       <div className="relative flex items-end justify-center gap-3 sm:gap-5 px-5" style={{ minHeight: tubeH + capH }}>
         {/* rack plate, in front of the tubes */}
         <div

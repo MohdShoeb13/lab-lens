@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from backend.analytics.engine import build_longitudinal_snapshot
 from backend.analytics.qa_service import GroundedQAService
 from backend.config import Settings, get_settings
 from backend.domain.registry import get_registry
 from backend.ingestion.pdf_reader import PDFExtractionError
-from backend.ingestion.pipeline import IngestionPipeline
+from backend.ingestion.pipeline import CommitValidationError, IngestionPipeline
 from backend.llm.providers import LLMProviderError, get_llm_provider
 from backend.schemas import (
     CommitStageRequest,
@@ -28,11 +31,43 @@ from backend.storage.repository import LabLensRepository
 
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "pdfs"
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 64 * 1024
+ALLOWED_ORIGINS = {
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+}
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}',
-)
+
+class _JsonLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload = {
+            "ts": self.formatTime(record, self.datefmt),
+            "level": record.levelname,
+            "logger": record.name,
+            "msg": record.getMessage(),
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+
+def _configure_logging() -> None:
+    root = logging.getLogger()
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(_JsonLogFormatter())
+        root.addHandler(handler)
+    else:
+        for handler in root.handlers:
+            handler.setFormatter(_JsonLogFormatter())
+    root.setLevel(logging.INFO)
+    # Never log full outbound HTTP URLs at INFO (defense-in-depth against credential leaks)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+_configure_logging()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -49,17 +84,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="Longitudinal Medical Lab Report Intelligence with Deterministic Invariants & Grounded AI Q&A",
     )
 
+    allowed_origins = cfg.allowed_origins
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:4173",
-        ],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=sorted(allowed_origins),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-LabLens"],
     )
+
+    @app.middleware("http")
+    async def guard_cross_origin_mutations(request: Request, call_next):
+        """Block cross-origin simple requests (e.g. fetch(..., {mode: 'no-cors'})) to mutating/costly routes."""
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            origin = request.headers.get("origin")
+            if origin is not None:
+                if origin not in allowed_origins or request.headers.get("x-lablens") != "1":
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": {
+                                "code": "FORBIDDEN_ORIGIN",
+                                "message": "Cross-origin state-changing request rejected.",
+                            }
+                        },
+                    )
+        return await call_next(request)
 
     # Attach services on app.state for easy test inspection
     app.state.repo = repo
@@ -118,21 +168,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return items
 
     @app.post("/api/ingest/upload", response_model=StagedImportResponse)
-    async def upload_pdf(file: UploadFile = File(...)) -> StagedImportResponse:
+    async def upload_pdf(request: Request, file: UploadFile = File(...)) -> StagedImportResponse:
         filename = file.filename or "uploaded_report.pdf"
         if not filename.lower().endswith(".pdf"):
             raise HTTPException(
                 status_code=400,
                 detail={"code": "INVALID_FILE_TYPE", "message": "Only .pdf lab reports are accepted."},
             )
-        content = await file.read()
-        if len(content) > 15 * 1024 * 1024:
+        content_len_hdr = request.headers.get("content-length")
+        if content_len_hdr and content_len_hdr.isdigit() and int(content_len_hdr) > MAX_UPLOAD_BYTES + 1024 * 1024:
             raise HTTPException(
                 status_code=413,
                 detail={"code": "FILE_TOO_LARGE", "message": "PDF exceeds 15 MB limit."},
             )
+        chunks: list[bytes] = []
+        total_size = 0
+        while True:
+            chunk = await file.read(UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total_size += len(chunk)
+            if total_size > MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail={"code": "FILE_TOO_LARGE", "message": "PDF exceeds 15 MB limit."},
+                )
+            chunks.append(chunk)
+        content = b"".join(chunks)
         try:
-            return pipeline.stage_pdf(content, filename=filename)
+            return await run_in_threadpool(pipeline.stage_pdf, content, filename)
         except PDFExtractionError as exc:
             raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
         except LLMProviderError as exc:
@@ -189,12 +253,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return pipeline.commit_staged_import(stage_id, request)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": str(exc)}) from exc
+        except CommitValidationError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from exc
 
     @app.get("/api/longitudinal", response_model=LongitudinalSnapshot)
     def get_longitudinal() -> LongitudinalSnapshot:
         return build_longitudinal_snapshot(repo, registry=registry)
 
-    @app.get("/api/brief", response_model=GroundedAnswer)
+    @app.post("/api/brief", response_model=GroundedAnswer)
     def get_doctor_brief() -> GroundedAnswer:
         try:
             return qa_service.generate_doctor_brief()
@@ -211,6 +280,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/telemetry", response_model=TelemetrySummary)
     def get_telemetry() -> TelemetrySummary:
         return repo.get_telemetry_summary()
+
+    @app.delete("/api/reports/{report_id}")
+    def delete_report(report_id: str) -> dict:
+        deleted_obs = repo.delete_report(report_id)
+        if deleted_obs is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "NOT_FOUND", "message": f"Report '{report_id}' not found."},
+            )
+        return {"status": "deleted", "report_id": report_id, "observations_deleted": deleted_obs}
 
     @app.post("/api/reset")
     def reset_database() -> dict:

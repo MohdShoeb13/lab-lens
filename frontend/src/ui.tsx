@@ -15,9 +15,9 @@ export const CAP_CYCLE = ["#aed6e2", "#8cc2d9", "#619abf", "#4f83ab"];
 const FLAG: Record<string, { cls: string; icon: string }> = {
   normal: { cls: "pill pill-normal", icon: "●" },
   high: { cls: "pill pill-high", icon: "▲" },
-  abnormal: { cls: "pill pill-high", icon: "▲" },
+  abnormal: { cls: "pill pill-abnormal", icon: "✦" },
   low: { cls: "pill pill-low", icon: "▼" },
-  borderline: { cls: "pill pill-low", icon: "◆" },
+  borderline: { cls: "pill pill-borderline", icon: "◆" },
   unscored: { cls: "pill pill-unscored", icon: "◌" },
 };
 
@@ -41,13 +41,17 @@ export const FlagChip: React.FC<{ flag: string; className?: string; prefix?: str
 
 /** Dot color for a flag, used on chart points. */
 export const flagDot = (flag: string): string =>
-  flag === "high" || flag === "abnormal"
+  flag === "high"
     ? "#b44a49"
-    : flag === "low" || flag === "borderline"
-    ? "#e07a2f"
+    : flag === "abnormal"
+    ? "#7c306b"
+    : flag === "low"
+    ? "#c86a1f"
+    : flag === "borderline"
+    ? "#946d0c"
     : flag === "normal"
     ? "#3aa66a"
-    : "#b2b5b7";
+    : "#646b75";
 
 /** Small centrifuge spinner for busy states. */
 export const Spinner: React.FC<{ className?: string }> = ({ className = "" }) => (
@@ -90,7 +94,10 @@ export const RangeBar: React.FC<{ value: number; low: number; high: number; clas
   const min = low - span * 0.25;
   const max = high + span * 0.25;
   const pct = (v: number) => ((v - min) / (max - min)) * 100;
-  const mark = Math.min(98.5, Math.max(1.5, pct(value)));
+  const rawPct = pct(value);
+  const clampedLow = rawPct < 0;
+  const clampedHigh = rawPct > 100;
+  const mark = Math.min(98.5, Math.max(1.5, rawPct));
   return (
     <div className={className}>
       <div className="range-track" aria-hidden="true">
@@ -105,6 +112,15 @@ export const RangeBar: React.FC<{ value: number; low: number; high: number; clas
           {fmtNum(high)}
         </span>
       </div>
+      {(clampedLow || clampedHigh) && (
+        <div
+          className={`text-[11.5px] font-semibold mt-0.5 ${
+            clampedHigh ? "text-right text-high" : "text-left text-low"
+          }`}
+        >
+          {clampedLow ? "‹ below scale" : "above scale ›"}
+        </div>
+      )}
     </div>
   );
 };

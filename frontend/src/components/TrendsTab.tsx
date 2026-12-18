@@ -55,7 +55,7 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
       if (found) return found;
     }
     return (
-      snapshot.series.find((s) => s.canonical_code === "potassium") ||
+      snapshot.series.find((s) => s.has_interval_drift) ||
       snapshot.series.find((s) => s.persistent_out_of_range) ||
       snapshot.series[0]
     );
@@ -67,7 +67,7 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
         <span className="w-14 h-14 rounded-full bg-[var(--cap)] flex items-center justify-center mb-5">
           <Activity className="w-6 h-6 text-ink" />
         </span>
-        <h3 className="h-section">Nothing to chart yet</h3>
+        <h2 className="h-section">Nothing to chart yet</h2>
         <p className="text-[15px] text-ink-2 mt-2 max-w-[46ch]">
           Load the sample reports or upload your own PDF on the Ingest tab, and your trends will appear here.
         </p>
@@ -84,13 +84,85 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
       .filter((p) => p.canonical_value !== null)
       .map((p) => ({
         date: p.collection_date,
+        ts: Date.parse(`${p.collection_date}T00:00:00Z`),
         value: p.canonical_value,
         refLow: p.canonical_ref_low,
         refHigh: p.canonical_ref_high,
         raw: `${p.raw_value} ${p.raw_unit}`,
         interval: p.raw_ref_interval || "Not Printed",
         flag: p.flag_status,
+        censored: /^\s*[<>≤≥]/.test(p.raw_value),
       })) || [];
+
+  const formatChartDate = (ts: number) => {
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? String(ts) : d.toISOString().slice(0, 10);
+  };
+
+  const renderStatusMarker = (p: {
+    cx?: number;
+    cy?: number;
+    index?: number;
+    payload?: { flag: string; censored?: boolean };
+  }) => {
+    if (p.cx == null || p.cy == null) return <g key={`empty-${p.index}`} />;
+    const flag = p.payload?.flag ?? "unscored";
+    const censored = !!p.payload?.censored;
+    const color = flagDot(flag);
+    const fill = censored || flag === "unscored" ? "#ffffff" : color;
+    const stroke = censored || flag === "unscored" ? color : "#ffffff";
+    const sw = 2.2;
+
+    if (flag === "high" || flag === "abnormal") {
+      // Upward triangle ▲
+      return (
+        <polygon
+          key={`dot-${p.index}`}
+          points={`${p.cx},${p.cy - 7.5} ${p.cx - 7},${p.cy + 6} ${p.cx + 7},${p.cy + 6}`}
+          fill={fill}
+          stroke={stroke}
+          strokeWidth={sw}
+        />
+      );
+    }
+    if (flag === "low") {
+      // Downward triangle ▼
+      return (
+        <polygon
+          key={`dot-${p.index}`}
+          points={`${p.cx},${p.cy + 7.5} ${p.cx - 7},${p.cy - 6} ${p.cx + 7},${p.cy - 6}`}
+          fill={fill}
+          stroke={stroke}
+          strokeWidth={sw}
+        />
+      );
+    }
+    if (flag === "borderline") {
+      // Diamond ◆
+      return (
+        <polygon
+          key={`dot-${p.index}`}
+          points={`${p.cx},${p.cy - 7.5} ${p.cx + 7.5},${p.cy} ${p.cx},${p.cy + 7.5} ${p.cx - 7.5},${p.cy}`}
+          fill={fill}
+          stroke={stroke}
+          strokeWidth={sw}
+        />
+      );
+    }
+    // Circle ● (or hollow circle ◌ for unscored / censored)
+    return (
+      <circle
+        key={`dot-${p.index}`}
+        cx={p.cx}
+        cy={p.cy}
+        r={6.5}
+        fill={fill}
+        stroke={stroke}
+        strokeWidth={sw}
+        strokeDasharray={flag === "unscored" ? "3 2" : undefined}
+      />
+    );
+  };
 
 
   // Shade the reference range only where the report printed both bounds. Never invent a bound.
@@ -108,16 +180,16 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
       tone: "text-ink",
     },
     {
-      label: "Out of range 2+ times",
+      label: "Persistent out-of-range",
       value: snapshot.persistent_flags.length,
-      sub: "Across your reports",
+      sub: "Latest 2+ reports in a row",
       tone: "text-high",
     },
     {
       label: "False flags prevented",
       value: flipsPrevented,
       sub: `From ${snapshot.interval_drift_events.length} range changes`,
-      tone: "text-low",
+      tone: "text-[var(--cap-deep)]",
     },
     {
       label: "Similar tests kept apart",
@@ -250,7 +322,7 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                     s.anti_collision_group ||
                     s.not_measured_in_latest) && (
                     <div className="flex flex-wrap gap-1 mt-2">
-                      {s.persistent_out_of_range && <span className="pill pill-high">Out of range 2+ times</span>}
+                      {s.persistent_out_of_range && <span className="pill pill-high">Out of range in latest 2+</span>}
                       {s.has_interval_drift && <span className="pill pill-low">Range changed</span>}
                       {s.anti_collision_group && <span className="pill pill-quiet">Kept separate</span>}
                       {s.not_measured_in_latest && <span className="pill pill-unscored">Not in latest</span>}
@@ -290,9 +362,13 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
 
               {chartData.length > 0 ? (
                 <div className="w-full mb-6">
-                  <div className="h-72 w-full">
+                  <div
+                    className="h-72 w-full"
+                    role="img"
+                    aria-label={`Trend chart for ${activeSeries.display_name} (${activeSeries.canonical_unit}) across ${chartData.length} measurements. Full values and report ranges are listed in the table below.`}
+                  >
                     <ResponsiveContainer width="100%" height="100%">
-                      <ComposedChart data={bandData} margin={{ top: 12, right: 18, left: -6, bottom: 4 }}>
+                      <ComposedChart data={bandData} margin={{ top: 12, right: 20, left: 8, bottom: 4 }}>
                         <defs>
                           {/* Hatched band for the range printed on each report */}
                           <pattern
@@ -308,7 +384,12 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                         </defs>
                         <CartesianGrid stroke={CHART.grid} vertical={false} strokeDasharray="2 6" />
                         <XAxis
-                          dataKey="date"
+                          dataKey="ts"
+                          type="number"
+                          scale="time"
+                          domain={["dataMin", "dataMax"]}
+                          padding={{ left: 24, right: 24 }}
+                          tickFormatter={formatChartDate}
                           tick={{ fontSize: 12, fill: CHART.tick, fontWeight: 500 }}
                           axisLine={{ stroke: CHART.grid }}
                           tickLine={false}
@@ -319,8 +400,28 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                           domain={["auto", "auto"]}
                           axisLine={false}
                           tickLine={false}
+                          label={
+                            activeSeries.canonical_unit
+                              ? {
+                                  value: activeSeries.canonical_unit,
+                                  angle: -90,
+                                  position: "insideLeft",
+                                  style: { fill: CHART.tick, fontSize: 12, textAnchor: "middle" },
+                                }
+                              : undefined
+                          }
                         />
                         <Tooltip
+                          labelFormatter={(label) => formatChartDate(Number(label))}
+                          formatter={(val, name, item) => {
+                            if (Array.isArray(val)) {
+                              return [`${val[0]} – ${val[1]}`, name];
+                            }
+                            if (name === `Value (${activeSeries.canonical_unit})` && item?.payload?.censored) {
+                              return [`${item.payload.raw} (censored limit)`, name];
+                            }
+                            return [val, name];
+                          }}
                           contentStyle={{
                             fontSize: "13px",
                             borderRadius: "14px",
@@ -332,7 +433,7 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                         />
                         {hasBand && (
                           <Area
-                            type="linear"
+                            type="stepAfter"
                             dataKey="band"
                             name="Report reference range"
                             stroke="none"
@@ -343,7 +444,7 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                           />
                         )}
                         <Line
-                          type="linear"
+                          type="stepAfter"
                           dataKey="refHigh"
                           name="Report ref max"
                           stroke={CHART.bound}
@@ -353,7 +454,7 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                           connectNulls
                         />
                         <Line
-                          type="linear"
+                          type="stepAfter"
                           dataKey="refLow"
                           name="Report ref min"
                           stroke={CHART.bound}
@@ -369,17 +470,7 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                           stroke={CHART.value}
                           strokeWidth={2.5}
                           animationDuration={900}
-                          dot={(p: { cx?: number; cy?: number; index?: number; payload?: { flag: string } }) => (
-                            <circle
-                              key={`dot-${p.index}`}
-                              cx={p.cx}
-                              cy={p.cy}
-                              r={6.5}
-                              fill={flagDot(p.payload?.flag ?? "unscored")}
-                              stroke="#fff"
-                              strokeWidth={2.5}
-                            />
-                          )}
+                          dot={renderStatusMarker}
                           activeDot={{ r: 8, stroke: "#fff", strokeWidth: 3, fill: CHART.value }}
                         />
                       </ComposedChart>
@@ -406,10 +497,22 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
                         limit (one-sided, so no band)
                       </span>
                     )}
-                    <span className="flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-full bg-ok-dot" /> normal
-                      <span className="w-2.5 h-2.5 rounded-full bg-high-dot ml-2" /> high
-                      <span className="w-2.5 h-2.5 rounded-full bg-low-dot ml-2" /> low
+                    <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-ok" aria-hidden="true">●</span> normal
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-high" aria-hidden="true">▲</span> high / abnormal
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-low" aria-hidden="true">▼</span> low
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-low" aria-hidden="true">◆</span> borderline
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="text-ink-2" aria-hidden="true">◌</span> unscored / limit
+                      </span>
                     </span>
                   </div>
                   <p className="text-[12.5px] text-ink-2 text-center mt-1.5">
@@ -519,12 +622,15 @@ export const TrendsTab: React.FC<Props> = ({ snapshot, onGoIngest }) => {
           {snapshot.unscored_observations.length > 0 && (
             <div className="note note-cap text-[14px] flex items-start gap-2.5">
               <AlertCircle className="w-5 h-5 text-[var(--cap-deep)] shrink-0 mt-0.5" />
-              <div>
-                <strong>Not scored, because no range was printed:</strong>{" "}
-                {snapshot.unscored_observations
-                  .map((u) => `${u.display_name} on ${u.collection_date} (${u.raw_value} ${u.raw_unit})`)
-                  .join("; ")}
-                .
+              <div className="space-y-1">
+                <strong>Unscored observations ({snapshot.unscored_observations.length}):</strong>
+                <ul className="list-disc pl-5 space-y-0.5 text-[13.5px]">
+                  {snapshot.unscored_observations.map((u, idx) => (
+                    <li key={`${u.canonical_code}-${u.collection_date}-${idx}`}>
+                      <strong>{u.display_name}</strong> on {u.collection_date} ({u.raw_value} {u.raw_unit}): {u.reason}
+                    </li>
+                  ))}
+                </ul>
               </div>
             </div>
           )}

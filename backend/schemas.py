@@ -45,7 +45,9 @@ class VerificationIssue(BaseModel):
         "EVIDENCE_NOT_FOUND",
         "LOW_CONFIDENCE",
         "UNPARSABLE_VALUE",
+        "IMPLAUSIBLE_VALUE",
         "MISSING_REFERENCE_INTERVAL",
+        "UNPARSED_REFERENCE_INTERVAL",
     ]
     severity: Literal["warning", "blocking"]
     message: str
@@ -120,6 +122,7 @@ class CommitSummary(BaseModel):
     observations_inserted: int
     observations_upgraded: int
     observations_preserved_from_overwrite: int
+    observations_duplicates_skipped: int = 0
     observations_skipped: int
 
 
@@ -219,5 +222,7 @@ class TelemetrySummary(BaseModel):
     total_completion_tokens: int
     total_pii_redactions: int
     failed_ingests: int
+    review_flags_count: int = 0
+    citation_warnings_count: int = 0
     verification_warnings_count: int
     recent_events: list[dict]

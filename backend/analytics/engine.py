@@ -7,6 +7,7 @@ drift audits, anti-collision assay splits, not-measured-in-latest markers, and u
 from __future__ import annotations
 
 from collections import defaultdict
+import math
 
 from backend.domain.intervals import (
     evaluate_observation,
@@ -32,6 +33,54 @@ def _norm_interval(raw: str | None) -> str:
     return " ".join(raw.replace("—", "-").replace("–", "-").split()).strip()
 
 
+def _intervals_equivalent(p_prev: LongitudinalPoint, p_next: LongitudinalPoint) -> bool:
+    """Compare two reference intervals, using a rounding tolerance when units differ."""
+    unit_prev = p_prev.raw_unit.strip().lower().replace("μ", "µ")
+    unit_next = p_next.raw_unit.strip().lower().replace("μ", "µ")
+    if unit_prev != unit_next:
+        low_match = (
+            (p_prev.canonical_ref_low is None and p_next.canonical_ref_low is None)
+            or (
+                p_prev.canonical_ref_low is not None
+                and p_next.canonical_ref_low is not None
+                and math.isclose(p_prev.canonical_ref_low, p_next.canonical_ref_low, rel_tol=0.02, abs_tol=0.15)
+            )
+        )
+        high_match = (
+            (p_prev.canonical_ref_high is None and p_next.canonical_ref_high is None)
+            or (
+                p_prev.canonical_ref_high is not None
+                and p_next.canonical_ref_high is not None
+                and math.isclose(p_prev.canonical_ref_high, p_next.canonical_ref_high, rel_tol=0.02, abs_tol=0.15)
+            )
+        )
+        if (
+            (p_prev.canonical_ref_low is not None or p_prev.canonical_ref_high is not None)
+            and low_match
+            and high_match
+        ):
+            return True
+    return _norm_interval(p_prev.raw_ref_interval) == _norm_interval(p_next.raw_ref_interval)
+
+
+def _latest_panel_date(obs_rows: list[dict], report_dates: list[str]) -> str | None:
+    """Pick the latest comprehensive full-report date rather than a single-test follow-up printout."""
+    if not report_dates:
+        return None
+    full_counts: dict[str, int] = defaultdict(int)
+    for row in obs_rows:
+        if row.get("source_kind") == "full_report":
+            full_counts[row["collection_date"]] += 1
+    if not full_counts:
+        return report_dates[-1]
+    max_panel = max(full_counts.values())
+    min_comprehensive = max(3, max_panel // 3)
+    comprehensive_dates = sorted(d for d, cnt in full_counts.items() if cnt >= min_comprehensive)
+    if comprehensive_dates:
+        return comprehensive_dates[-1]
+    return sorted(full_counts.keys())[-1]
+
+
 def build_longitudinal_snapshot(
     repo: LabLensRepository,
     registry: AssayRegistry | None = None,
@@ -42,7 +91,7 @@ def build_longitudinal_snapshot(
     reports = repo.fetch_all_reports()
 
     report_dates = sorted({r["collection_date"] for r in obs_rows})
-    latest_date = report_dates[-1] if report_dates else None
+    latest_date = _latest_panel_date(obs_rows, report_dates)
 
     grouped: dict[str, list[dict]] = defaultdict(list)
     for row in obs_rows:
@@ -107,22 +156,7 @@ def build_longitudinal_snapshot(
         for i in range(len(full_points) - 1):
             p_prev = full_points[i]
             p_next = full_points[i + 1]
-            # Compare normalized canonical intervals when units differ, else raw interval strings
-            prev_sig = (
-                f"{p_prev.canonical_ref_low}-{p_prev.canonical_ref_high}"
-                if (p_prev.unit_converted or p_next.unit_converted)
-                and p_prev.canonical_ref_low is not None
-                and p_next.canonical_ref_low is not None
-                else _norm_interval(p_prev.raw_ref_interval)
-            )
-            next_sig = (
-                f"{p_next.canonical_ref_low}-{p_next.canonical_ref_high}"
-                if (p_prev.unit_converted or p_next.unit_converted)
-                and p_prev.canonical_ref_low is not None
-                and p_next.canonical_ref_low is not None
-                else _norm_interval(p_next.raw_ref_interval)
-            )
-            if prev_sig != next_sig:
+            if not _intervals_equivalent(p_prev, p_next):
                 has_drift = True
                 # Counterfactual check: would judging p_prev by p_next's interval (or vice versa) falsely flip status?
                 prev_parsed_val = parse_observed_value(p_prev.raw_value)
@@ -139,8 +173,17 @@ def build_longitudinal_snapshot(
                 hyp_prev_flag, _ = evaluate_observation(prev_parsed_val, next_int, p_prev.canonical_value)
                 hyp_next_flag, _ = evaluate_observation(next_parsed_val, prev_int, p_next.canonical_value)
 
-                prev_flipped = hyp_prev_flag != p_prev.flag_status
-                next_flipped = hyp_next_flag != p_next.flag_status
+                # Never count an unscored status on either side as a prevented false flag.
+                prev_flipped = (
+                    p_prev.flag_status != "unscored"
+                    and hyp_prev_flag != "unscored"
+                    and hyp_prev_flag != p_prev.flag_status
+                )
+                next_flipped = (
+                    p_next.flag_status != "unscored"
+                    and hyp_next_flag != "unscored"
+                    and hyp_next_flag != p_next.flag_status
+                )
                 flip_prevented = prev_flipped or next_flipped
 
                 if prev_flipped:
@@ -179,8 +222,14 @@ def build_longitudinal_snapshot(
                 )
 
         oor_count = sum(1 for p in points if p.flag_status in ABNORMAL_FLAGS)
-        is_persistent = oor_count >= persistent_threshold
-        not_in_latest = bool(latest_date and all(p.collection_date != latest_date for p in points))
+        trailing_oor = 0
+        for p in reversed(points):
+            if p.flag_status in ABNORMAL_FLAGS:
+                trailing_oor += 1
+            else:
+                break
+        is_persistent = trailing_oor >= persistent_threshold
+        not_in_latest = bool(latest_date and all(p.collection_date < latest_date for p in points))
 
         series_obj = AssaySeries(
             canonical_code=code,

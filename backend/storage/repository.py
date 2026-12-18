@@ -69,6 +69,7 @@ class LabLensRepository:
                 );
 
                 CREATE TABLE IF NOT EXISTS observations (
+                    obs_id TEXT PRIMARY KEY,
                     collection_date TEXT NOT NULL,
                     canonical_code TEXT NOT NULL,
                     report_id TEXT NOT NULL,
@@ -91,9 +92,13 @@ class LabLensRepository:
                     evidence_snippet TEXT NOT NULL,
                     source_page INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL,
-                    PRIMARY KEY (collection_date, canonical_code),
-                    FOREIGN KEY (report_id) REFERENCES reports(report_id)
+                    FOREIGN KEY (report_id) REFERENCES reports(report_id) ON DELETE CASCADE
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_observations_date_code
+                    ON observations (collection_date, canonical_code);
+                CREATE INDEX IF NOT EXISTS idx_observations_report_id
+                    ON observations (report_id);
 
                 CREATE TABLE IF NOT EXISTS staged_imports (
                     stage_id TEXT PRIMARY KEY,
@@ -126,6 +131,64 @@ class LabLensRepository:
                 );
                 """
             )
+            self._migrate_observations_if_needed(conn)
+
+    def _migrate_observations_if_needed(self, conn: sqlite3.Connection) -> None:
+        """Upgrade legacy composite-PK observations tables to append-only obs_id history tables."""
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(observations)").fetchall()}
+        if "obs_id" in cols:
+            return
+        conn.executescript(
+            """
+            CREATE TABLE observations_v2 (
+                obs_id TEXT PRIMARY KEY,
+                collection_date TEXT NOT NULL,
+                canonical_code TEXT NOT NULL,
+                report_id TEXT NOT NULL,
+                lab_name TEXT NOT NULL,
+                package_name TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                raw_test_name TEXT NOT NULL,
+                raw_value TEXT NOT NULL,
+                canonical_value REAL,
+                raw_unit TEXT NOT NULL,
+                canonical_unit TEXT NOT NULL,
+                unit_converted INTEGER NOT NULL DEFAULT 0,
+                raw_ref_interval TEXT,
+                canonical_ref_low REAL,
+                canonical_ref_high REAL,
+                flag_status TEXT NOT NULL,
+                flag_reason TEXT NOT NULL,
+                evidence_snippet TEXT NOT NULL,
+                source_page INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (report_id) REFERENCES reports(report_id) ON DELETE CASCADE
+            );
+            INSERT INTO observations_v2 (
+                obs_id, collection_date, canonical_code, report_id, lab_name, package_name,
+                source_kind, display_name, category, raw_test_name, raw_value,
+                canonical_value, raw_unit, canonical_unit, unit_converted,
+                raw_ref_interval, canonical_ref_low, canonical_ref_high,
+                flag_status, flag_reason, evidence_snippet, source_page, updated_at
+            )
+            SELECT
+                'obs_' || lower(hex(randomblob(6))),
+                collection_date, canonical_code, report_id, lab_name, package_name,
+                source_kind, display_name, category, raw_test_name, raw_value,
+                canonical_value, raw_unit, canonical_unit, unit_converted,
+                raw_ref_interval, canonical_ref_low, canonical_ref_high,
+                flag_status, flag_reason, evidence_snippet, source_page, updated_at
+            FROM observations;
+            DROP TABLE observations;
+            ALTER TABLE observations_v2 RENAME TO observations;
+            CREATE INDEX IF NOT EXISTS idx_observations_date_code
+                ON observations (collection_date, canonical_code);
+            CREATE INDEX IF NOT EXISTS idx_observations_report_id
+                ON observations (report_id);
+            """
+        )
 
     # --- Staged Imports ---
 
@@ -219,11 +282,34 @@ class LabLensRepository:
         inserted = 0
         upgraded = 0
         preserved = 0
+        duplicates = 0
         skipped = 0
         reports_upserted: list[str] = []
 
-        # Group approved rows by (observation_date, source_kind) so trend backfills create distinct provenance records
+        # Group approved rows by (observation_date, source_kind) and create report rows lazily
+        # only when at least one observation actually inserts or upgrades into history.
         report_id_map: dict[tuple[str, str], str] = {}
+
+        def _ensure_report_id(conn: sqlite3.Connection, obs: StagedObservation) -> str:
+            key = (obs.observation_date, obs.source_kind)
+            if key in report_id_map:
+                return report_id_map[key]
+            rid = f"rpt_{obs.observation_date.replace('-', '')}_{obs.source_kind[:4]}_{uuid.uuid4().hex[:6]}"
+            pkg = (
+                stage.package_name
+                if obs.source_kind == "full_report"
+                else f"Trend restatement from {stage.collection_date} ({stage.package_name})"
+            )
+            conn.execute(
+                """
+                INSERT INTO reports (report_id, collection_date, lab_name, package_name, source_kind, filename, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (rid, obs.observation_date, stage.lab_name, pkg, obs.source_kind, stage.filename, _utc_now()),
+            )
+            report_id_map[key] = rid
+            reports_upserted.append(rid)
+            return rid
 
         with self._connect() as conn:
             for obs in updated_rows:
@@ -231,45 +317,53 @@ class LabLensRepository:
                     skipped += 1
                     continue
 
-                key = (obs.observation_date, obs.source_kind)
-                if key not in report_id_map:
-                    rid = f"rpt_{obs.observation_date.replace('-', '')}_{obs.source_kind[:4]}_{uuid.uuid4().hex[:6]}"
-                    pkg = (
-                        stage.package_name
-                        if obs.source_kind == "full_report"
-                        else f"Trend restatement from {stage.collection_date} ({stage.package_name})"
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO reports (report_id, collection_date, lab_name, package_name, source_kind, filename, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (rid, obs.observation_date, stage.lab_name, pkg, obs.source_kind, stage.filename, _utc_now()),
-                    )
-                    report_id_map[key] = rid
-                    reports_upserted.append(rid)
-
-                report_id = report_id_map[key]
-                existing = conn.execute(
-                    "SELECT source_kind FROM observations WHERE collection_date = ? AND canonical_code = ?",
+                existing_rows = conn.execute(
+                    """
+                    SELECT source_kind, raw_value, raw_unit, raw_ref_interval, lab_name, flag_status
+                    FROM observations
+                    WHERE collection_date = ? AND canonical_code = ?
+                    ORDER BY updated_at DESC, rowid DESC
+                    """,
                     (obs.observation_date, obs.canonical_code),
-                ).fetchone()
+                ).fetchall()
 
-                if existing is None:
-                    self._upsert_observation(conn, report_id, stage, obs)
+                if not existing_rows:
+                    report_id = _ensure_report_id(conn, obs)
+                    self._insert_observation(conn, report_id, stage, obs)
                     inserted += 1
                 else:
-                    existing_rank = PROVENANCE_RANK.get(existing["source_kind"], 0)
+                    # Determine the current winning observation's provenance rank
+                    current_best = max(
+                        existing_rows,
+                        key=lambda r: PROVENANCE_RANK.get(r["source_kind"], 0),
+                    )
+                    existing_rank = PROVENANCE_RANK.get(current_best["source_kind"], 0)
                     incoming_rank = PROVENANCE_RANK.get(obs.source_kind, 0)
-                    if incoming_rank >= existing_rank:
-                        self._upsert_observation(conn, report_id, stage, obs)
-                        upgraded += 1
-                    else:
+
+                    if incoming_rank < existing_rank:
                         # INVARIANT: Never let a narrower trend_restatement overwrite a full_report!
                         preserved += 1
+                    elif (
+                        incoming_rank == existing_rank
+                        and current_best["raw_value"] == obs.raw_value
+                        and current_best["raw_unit"] == obs.raw_unit
+                        and (current_best["raw_ref_interval"] or "") == (obs.raw_ref_interval or "")
+                        and current_best["lab_name"] == stage.lab_name
+                        and current_best["flag_status"] == obs.flag_status
+                    ):
+                        # Exact duplicate re-import of an already stored observation -> idempotent no-op
+                        duplicates += 1
+                    else:
+                        # Higher provenance OR corrected/second-lab value on same day:
+                        # append to observation history instead of destroying the prior row.
+                        report_id = _ensure_report_id(conn, obs)
+                        self._insert_observation(conn, report_id, stage, obs)
+                        upgraded += 1
 
+            # Clear redacted_text after commit (S5): committed stages are idempotent (409) and
+            # no longer need raw report text retained in SQLite.
             conn.execute(
-                "UPDATE staged_imports SET status = 'committed', rows_json = ? WHERE stage_id = ?",
+                "UPDATE staged_imports SET status = 'committed', redacted_text = '', rows_json = ? WHERE stage_id = ?",
                 (json.dumps([r.model_dump(mode="json") for r in updated_rows]), stage.stage_id),
             )
 
@@ -279,10 +373,11 @@ class LabLensRepository:
             observations_inserted=inserted,
             observations_upgraded=upgraded,
             observations_preserved_from_overwrite=preserved,
+            observations_duplicates_skipped=duplicates,
             observations_skipped=skipped,
         )
 
-    def _upsert_observation(
+    def _insert_observation(
         self,
         conn: sqlite3.Connection,
         report_id: str,
@@ -296,15 +391,16 @@ class LabLensRepository:
         )
         conn.execute(
             """
-            INSERT OR REPLACE INTO observations (
-                collection_date, canonical_code, report_id, lab_name, package_name,
+            INSERT INTO observations (
+                obs_id, collection_date, canonical_code, report_id, lab_name, package_name,
                 source_kind, display_name, category, raw_test_name, raw_value,
                 canonical_value, raw_unit, canonical_unit, unit_converted,
                 raw_ref_interval, canonical_ref_low, canonical_ref_high,
                 flag_status, flag_reason, evidence_snippet, source_page, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                f"obs_{uuid.uuid4().hex[:12]}",
                 obs.observation_date,
                 obs.canonical_code,
                 report_id,
@@ -333,11 +429,69 @@ class LabLensRepository:
     # --- Queries ---
 
     def fetch_all_observations(self) -> list[dict[str, Any]]:
+        """Return the current winning observation per (collection_date, canonical_code).
+
+        Full history is preserved in SQLite; when multiple rows exist for the same day/assay,
+        the highest-provenance (full_report > trend_restatement) and most recent entry wins.
+        """
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM observations ORDER BY collection_date ASC, category ASC, display_name ASC"
+                "SELECT *, rowid AS _rowid FROM observations ORDER BY collection_date ASC, updated_at ASC, rowid ASC"
             ).fetchall()
+
+        winners: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            item = dict(r)
+            rowid = item.pop("_rowid")
+            key = (item["collection_date"], item["canonical_code"])
+            rank = PROVENANCE_RANK.get(item["source_kind"], 0)
+            prev = winners.get(key)
+            if prev is None:
+                item["_rank"] = rank
+                item["_rowid"] = rowid
+                winners[key] = item
+            else:
+                if rank > prev["_rank"] or (
+                    rank == prev["_rank"]
+                    and (item["updated_at"], rowid) >= (prev["updated_at"], prev["_rowid"])
+                ):
+                    item["_rank"] = rank
+                    item["_rowid"] = rowid
+                    winners[key] = item
+
+        result = []
+        for item in winners.values():
+            item.pop("_rank", None)
+            item.pop("_rowid", None)
+            result.append(item)
+        result.sort(key=lambda x: (x["collection_date"], x["category"], x["display_name"]))
+        return result
+
+    def fetch_observation_history(self, canonical_code: str | None = None) -> list[dict[str, Any]]:
+        """Return all stored observation versions (including superseded ones)."""
+        with self._connect() as conn:
+            if canonical_code:
+                rows = conn.execute(
+                    "SELECT * FROM observations WHERE canonical_code = ? ORDER BY collection_date ASC, updated_at ASC, rowid ASC",
+                    (canonical_code,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM observations ORDER BY collection_date ASC, updated_at ASC, rowid ASC"
+                ).fetchall()
             return [dict(r) for r in rows]
+
+    def delete_report(self, report_id: str) -> int | None:
+        """Delete one committed report and cascade-delete its observations. Returns deleted obs count or None if missing."""
+        with self._connect() as conn:
+            exists = conn.execute("SELECT 1 FROM reports WHERE report_id = ?", (report_id,)).fetchone()
+            if not exists:
+                return None
+            obs_count = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM observations WHERE report_id = ?", (report_id,)
+            ).fetchone()["cnt"]
+            conn.execute("DELETE FROM reports WHERE report_id = ?", (report_id,))
+            return int(obs_count)
 
     def fetch_all_reports(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -405,11 +559,13 @@ class LabLensRepository:
                 """
                 SELECT
                     COUNT(*) AS total_events,
-                    COALESCE(AVG(latency_ms), 0) AS avg_latency_ms,
+                    COALESCE(AVG(CASE WHEN latency_ms > 0 THEN latency_ms END), 0) AS avg_latency_ms,
                     COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
                     COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
                     COALESCE(SUM(pii_redactions), 0) AS total_pii_redactions,
                     COALESCE(SUM(CASE WHEN event_type = 'ingest' AND status = 'error' THEN 1 ELSE 0 END), 0) AS failed_ingests,
+                    COALESCE(SUM(CASE WHEN event_type = 'ingest' THEN warnings_count ELSE 0 END), 0) AS review_flags_count,
+                    COALESCE(SUM(CASE WHEN event_type IN ('qa', 'brief') THEN warnings_count ELSE 0 END), 0) AS citation_warnings_count,
                     COALESCE(SUM(warnings_count), 0) AS verification_warnings_count
                 FROM telemetry_events
                 """
@@ -432,6 +588,8 @@ class LabLensRepository:
             total_completion_tokens=int(agg["total_completion_tokens"]),
             total_pii_redactions=int(agg["total_pii_redactions"]),
             failed_ingests=int(agg["failed_ingests"]),
+            review_flags_count=int(agg["review_flags_count"]),
+            citation_warnings_count=int(agg["citation_warnings_count"]),
             verification_warnings_count=int(agg["verification_warnings_count"]),
             recent_events=recent,
         )

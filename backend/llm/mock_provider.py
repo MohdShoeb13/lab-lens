@@ -19,8 +19,12 @@ from backend.schemas import (
 from backend.llm.base import LLMCallResult
 
 
+_DEFINITIONAL_RE = re.compile(
+    r"^\s*(?:what\s+does|what\s+is\s+the\s+meaning\s+of|define)\s+['\"]?(?:diagnostic|diagnosis|prescrib\w*|dosage)['\"]?\s*(?:mean)?",
+    re.I,
+)
 _DIAGNOSIS_PATTERNS = re.compile(
-    r"\b(do i have|diagnos\w*|prescrib\w*|dosage|dose|medication|medicine|should i take|treat(?:ment)?|cure|start taking|statin|metformin|allopurinol)\b",
+    r"\b(do i have|am i (?:diabetic|prediabetic|hypothyroid|hyperthyroid|anemic|sick|ill)|is my (?:thyroid|liver|kidney|heart|pancreas) failing|diagnos(?:e|ing|is)|prescrib\w*|dosage|dose|medication|medicine|should i (?:take|start|stop)|treat(?:ment)?|cure|start taking|statin|metformin|allopurinol)\b",
     re.I,
 )
 
@@ -178,7 +182,7 @@ class MockLLMProvider:
             return self._build_doctor_brief(snapshot, t0)
 
         # 2. Strict non-diagnostic / non-prescription refusal guardrail
-        if _DIAGNOSIS_PATTERNS.search(q_lower):
+        if not _DEFINITIONAL_RE.search(q_lower) and _DIAGNOSIS_PATTERNS.search(q_lower):
             latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
             return LLMCallResult(
                 data=GroundedAnswer(
@@ -383,19 +387,67 @@ class MockLLMProvider:
             sections.append("**Lab Reference Interval Changes Preserved:**\n" + "\n".join(drift_lines))
 
         if snapshot.not_measured_in_latest:
-            nm_lines = [
-                f"- **{item['display_name']}**: not included in latest package ({snapshot.report_dates[-1]}); "
-                f"last measured **{item['last_measured_date']}** at `{item['last_value']} {item['last_unit']}`."
-                for item in snapshot.not_measured_in_latest[:5]
-            ]
+            nm_lines = []
+            for item in snapshot.not_measured_in_latest[:5]:
+                panel_date = item.get("latest_report_date") or snapshot.report_dates[-1]
+                nm_lines.append(
+                    f"- **{item['display_name']}**: not included in latest full panel ({panel_date}); "
+                    f"last measured **{item['last_measured_date']}** at `{item['last_value']} {item['last_unit']}`."
+                )
+                citations.append(
+                    Citation(
+                        report_date=item["last_measured_date"],
+                        canonical_code=item["canonical_code"],
+                        display_name=item["display_name"],
+                        quoted_value=item["last_value"],
+                    )
+                )
             sections.append("**Not Measured in Latest Package (not missing data):**\n" + "\n".join(nm_lines))
 
-        doctor_questions = [
-            "Several markers (e.g., Uric Acid, Triglycerides, Lymphocytes) have stayed outside their report intervals across multiple panels — which ones merit priority follow-up?",
-            "Fasting Glucose trended upward across the recorded panels while HbA1c stayed within range — should we evaluate fasting/post-prandial glucose more closely?",
-            "Because my newest wellness package omitted Vitamin D and Vitamin B12 (last checked earlier), should we include them in my next draw?",
-            "My thyroid panel switched from Free T3/T4 to Total T3/T4 between packages — which assay do you prefer for consistent longitudinal tracking?",
-        ]
+        if not citations and snapshot.series:
+            first_s = snapshot.series[0]
+            last_p = first_s.points[-1]
+            sections.append(
+                f"- **{first_s.display_name}**: `{last_p.raw_value} {last_p.raw_unit}` on **{last_p.collection_date}** (`{last_p.flag_status}`)."
+            )
+            citations.append(
+                Citation(
+                    report_date=last_p.collection_date,
+                    canonical_code=first_s.canonical_code,
+                    display_name=first_s.display_name,
+                    quoted_value=last_p.raw_value,
+                )
+            )
+
+        doctor_questions: list[str] = []
+        if snapshot.persistent_flags:
+            top_names = ", ".join(pf["display_name"] for pf in snapshot.persistent_flags[:3])
+            doctor_questions.append(
+                f"Several markers ({top_names}) stayed outside their report intervals across multiple panels — which ones merit priority follow-up?"
+            )
+        if snapshot.interval_drift_events:
+            drift_names = ", ".join(d.display_name for d in snapshot.interval_drift_events[:2])
+            doctor_questions.append(
+                f"Lab reference intervals shifted across reports for {drift_names} — how should we interpret those values together?"
+            )
+        if snapshot.not_measured_in_latest:
+            omitted_names = ", ".join(item["display_name"] for item in snapshot.not_measured_in_latest[:3])
+            doctor_questions.append(
+                f"Because my newest panel omitted {omitted_names}, should we include any of them in my next draw?"
+            )
+        if snapshot.assay_splits_preserved:
+            split_desc = "; ".join(" vs ".join(sp["separate_series"]) for sp in snapshot.assay_splits_preserved[:2])
+            doctor_questions.append(
+                f"My panels switched between distinct assays ({split_desc}) — which assay do you prefer for consistent longitudinal tracking?"
+            )
+        if len(doctor_questions) < 2:
+            doctor_questions.append(
+                "Based on my recorded lab history, are there any trends or repeat tests you recommend for my next visit?"
+            )
+        if len(doctor_questions) < 2:
+            doctor_questions.append(
+                "What follow-up schedule makes sense for tracking these markers over time?"
+            )
 
         latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
         return LLMCallResult(

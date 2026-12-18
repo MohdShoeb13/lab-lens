@@ -1,12 +1,11 @@
-import React, { Suspense, useCallback, useEffect, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Activity, ArrowUpRight, FileUp, FlaskConical, RotateCcw, Stethoscope, TrendingUp } from "lucide-react";
 import { AnimatePresence, MotionConfig, motion, preloadFeatures } from "motion/react";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { IngestTab } from "./components/IngestTab";
 import { QATab } from "./components/QATab";
 import { SampleRack, prettyDate } from "./components/SampleRack";
 import { TelemetryTab } from "./components/TelemetryTab";
-import { TrendsTab } from "./components/TrendsTab";
 import type {
   AssaySeries,
   FixtureItem,
@@ -15,10 +14,14 @@ import type {
   RegistryAssay,
   TelemetrySummary,
 } from "./types";
-import { FlagChip, RangeBar, TickGauge, Tilt, flagDot, fmtNum } from "./ui";
+import { FlagChip, RangeBar, Spinner, TickGauge, Tilt, flagDot, fmtNum } from "./ui";
 
 // The 3D viewer (and three.js with it) loads only when the overview first shows.
 const SampleViewer3D = React.lazy(() => import("./components/SampleViewer3D"));
+// Split recharts out of the initial bundle until the user opens Trends.
+const TrendsTab = React.lazy(() =>
+  import("./components/TrendsTab").then((m) => ({ default: m.TrendsTab }))
+);
 
 const WEBGL_OK = (() => {
   try {
@@ -41,6 +44,13 @@ class ViewerBoundary extends React.Component<{ fallback: React.ReactNode; childr
 }
 
 type TabId = "ingest" | "trends" | "qa" | "telemetry";
+
+const TAB_IDS: TabId[] = ["ingest", "trends", "qa", "telemetry"];
+
+const readTabFromHash = (): TabId => {
+  const hash = window.location.hash.replace(/^#\/?/, "") as TabId;
+  return TAB_IDS.includes(hash) ? hash : "ingest";
+};
 
 const HERO: Record<TabId, { title: string; lead: string }> = {
   ingest: {
@@ -117,13 +127,49 @@ const pickKeyResults = (series: AssaySeries[]) =>
     .slice(0, 3);
 
 export default function App() {
-  const [tab, setTab] = useState<TabId>("ingest");
+  const [tab, setTabState] = useState<TabId>(readTabFromHash);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [fixtures, setFixtures] = useState<FixtureItem[]>([]);
   const [registry, setRegistry] = useState<RegistryAssay[]>([]);
   const [snapshot, setSnapshot] = useState<LongitudinalSnapshot | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
   const [backendOffline, setBackendOffline] = useState(false);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const resetDialogRef = useRef<HTMLDialogElement>(null);
+  const resetCancelRef = useRef<HTMLButtonElement>(null);
+  const resetTriggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const dialog = resetDialogRef.current;
+    if (!dialog) return;
+    if (confirmResetOpen) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+      resetCancelRef.current?.focus();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [confirmResetOpen]);
+
+  const setTab = useCallback((next: TabId) => {
+    setTabState(next);
+    if (window.location.hash !== `#${next}`) {
+      window.history.pushState(null, "", `#${next}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setTabState(readTabFromHash());
+    window.addEventListener("hashchange", onHash);
+    window.addEventListener("popstate", onHash);
+    return () => {
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("popstate", onHash);
+    };
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -149,9 +195,18 @@ export default function App() {
     refreshAll();
   }, [refreshAll]);
 
-  const handleReset = async () => {
-    await api.reset();
-    await refreshAll();
+  const handleConfirmReset = async () => {
+    setResetBusy(true);
+    setResetError(null);
+    try {
+      await api.reset();
+      setConfirmResetOpen(false);
+      await refreshAll();
+    } catch (err) {
+      setResetError(err instanceof ApiError ? err.message : "Could not reset local database.");
+    } finally {
+      setResetBusy(false);
+    }
   };
 
   // Fetch Motion's layout code up front so the first tab switch animates.
@@ -191,17 +246,45 @@ export default function App() {
               <span className="text-[19px] font-medium tracking-[-0.02em]">LabLens</span>
             </div>
 
-            <nav
+            <div
+              role="tablist"
               aria-label="Sections"
               className="order-last lg:order-none w-full lg:w-auto flex gap-1.5 overflow-x-auto [scrollbar-width:none] p-0.5"
+              onKeyDown={(e) => {
+                const idx = TAB_IDS.indexOf(tab);
+                if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  const next = TAB_IDS[(idx + 1) % TAB_IDS.length];
+                  setTab(next);
+                  document.getElementById(`tab-${next}`)?.focus();
+                } else if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  const prev = TAB_IDS[(idx - 1 + TAB_IDS.length) % TAB_IDS.length];
+                  setTab(prev);
+                  document.getElementById(`tab-${prev}`)?.focus();
+                } else if (e.key === "Home") {
+                  e.preventDefault();
+                  setTab(TAB_IDS[0]);
+                  document.getElementById(`tab-${TAB_IDS[0]}`)?.focus();
+                } else if (e.key === "End") {
+                  e.preventDefault();
+                  const last = TAB_IDS[TAB_IDS.length - 1];
+                  setTab(last);
+                  document.getElementById(`tab-${last}`)?.focus();
+                }
+              }}
             >
               {tabs.map((t) => {
                 const active = tab === t.id;
                 return (
                   <button
                     key={t.id}
+                    id={`tab-${t.id}`}
+                    role="tab"
+                    aria-selected={active}
+                    aria-controls={`panel-${t.id}`}
+                    tabIndex={active ? 0 : -1}
                     onClick={() => setTab(t.id)}
-                    aria-current={active ? "page" : undefined}
                     className={`relative shrink-0 px-4 py-2 rounded-full text-[14px] cursor-pointer transition-colors ${
                       active ? "" : "bg-white/70 border border-line hover:bg-white"
                     }`}
@@ -220,17 +303,27 @@ export default function App() {
                   </button>
                 );
               })}
-            </nav>
+            </div>
 
             <div className="flex items-center gap-2">
               <span
+                role="status"
+                aria-live="polite"
                 className="hidden sm:inline-flex items-center gap-2 text-[13px] text-ink-2 px-3 py-2 rounded-full bg-white/70 border border-line"
                 title={health ? `${health.provider}/${health.model}` : undefined}
               >
                 <span className={`w-2 h-2 rounded-full ${backendOffline ? "bg-high-dot" : "bg-ok-dot"}`} />
                 {backendOffline ? "Offline" : health ? `${health.observations_count} results stored` : "Connecting"}
               </span>
-              <button onClick={handleReset} title="Reset local SQLite database" className="btn btn-ghost btn-sm">
+              <button
+                ref={resetTriggerRef}
+                onClick={() => {
+                  setResetError(null);
+                  setConfirmResetOpen(true);
+                }}
+                title="Reset local SQLite database"
+                className="btn btn-ghost btn-sm"
+              >
                 <RotateCcw className="w-3.5 h-3.5" /> Reset
               </button>
             </div>
@@ -297,7 +390,7 @@ export default function App() {
 
                         <div className={`grid gap-4 lg:gap-5 ${persistent ? "sm:grid-cols-[1.3fr_1fr]" : ""}`}>
                           {persistent && (
-                            <Tilt className="sheet p-5">
+                            <div className="sheet p-5">
                               <div className="flex items-start justify-between gap-3">
                                 <div>
                                   <div className="text-[15px] font-medium">{persistent.display_name}</div>
@@ -327,14 +420,14 @@ export default function App() {
                                 <div className="w-px h-14 bg-line rotate-[18deg] mx-1" aria-hidden="true" />
                                 <div>
                                   <div className="flex items-center gap-1.5 text-[12.5px] text-ink-2">
-                                    <span className="w-2 h-2 rounded-full bg-ok-dot" />
+                                    <span className="w-2 h-2 rounded-full bg-[var(--cap-deep)]" />
                                     Range on that report
                                   </div>
                                   <div className="readout text-[26px] mt-1.5 pb-1 whitespace-nowrap">{persistent.latest_interval}</div>
                                 </div>
                               </div>
                               <div className="text-[12px] text-ink-2 mt-3">Measured {persistent.latest_date}</div>
-                            </Tilt>
+                            </div>
                           )}
 
                           <Tilt className="feature p-5 flex flex-col" max={8}>
@@ -383,7 +476,7 @@ export default function App() {
                             </div>
                             <div className="mt-4 grid gap-3 sm:grid-cols-3">
                               {keyResults.map(({ s, p }) => (
-                                <Tilt key={s.canonical_code} className="tile p-4" max={9}>
+                                <div key={s.canonical_code} className="tile p-4">
                                   <div className="text-[14px] font-medium truncate" title={s.display_name}>
                                     {s.display_name}
                                   </div>
@@ -402,14 +495,14 @@ export default function App() {
                                     high={p.canonical_ref_high as number}
                                     className="mt-3"
                                   />
-                                </Tilt>
+                                </div>
                               ))}
                             </div>
                           </div>
                         )}
 
                         <div className="grid gap-4 lg:gap-5 sm:grid-cols-[1.1fr_1fr]">
-                          <Tilt className="sheet p-5 flex flex-col">
+                          <div className="sheet p-5 flex flex-col">
                             <div className="flex items-start justify-between gap-3">
                               <div>
                                 <h2 className="text-[17px] font-medium">Inside their report's range</h2>
@@ -434,25 +527,25 @@ export default function App() {
                               </TickGauge>
                             </div>
                             <p className="text-[12px] text-ink-2 mt-auto">Unscored and non-numeric tests are not counted.</p>
-                          </Tilt>
+                          </div>
                           <div className="flex flex-col gap-4 lg:gap-5">
-                            <Tilt className="sheet p-5 flex-1">
+                            <div className="sheet p-5 flex-1">
                               <div className="flex items-start justify-between gap-2">
-                                <div className="text-[15px] font-medium">Out of range 2+ times</div>
-                                <span className="pill pill-quiet">Across reports</span>
+                                <div className="text-[15px] font-medium">Persistent out-of-range</div>
+                                <span className="pill pill-quiet">Latest 2+ reports</span>
                               </div>
                               <div className="flex items-end justify-between gap-2 mt-3">
                                 <div className="readout text-[32px]">{snapshot!.persistent_flags.length}</div>
                                 <div className="text-[12.5px] text-ink-2 pb-1">{`of ${testsTracked} tests`}</div>
                               </div>
-                              <div className="range-track mt-3" aria-hidden="true">
+                              <div className="h-2 rounded-full bg-ink/[0.07] overflow-hidden mt-3" aria-hidden="true">
                                 <div
-                                  className="range-fill"
-                                  style={{ left: 0, right: `${100 - (testsTracked ? (snapshot!.persistent_flags.length / testsTracked) * 100 : 0)}%` }}
+                                  className="h-full rounded-full bg-[var(--cap-deep)]"
+                                  style={{ width: `${testsTracked ? (snapshot!.persistent_flags.length / testsTracked) * 100 : 0}%` }}
                                 />
                               </div>
-                            </Tilt>
-                            <Tilt className="sheet p-5 flex-1">
+                            </div>
+                            <div className="sheet p-5 flex-1">
                               <div className="flex items-start justify-between gap-2">
                                 <div className="text-[15px] font-medium">Not in the latest report</div>
                                 <span className="pill pill-quiet">Not tested, not zero</span>
@@ -461,13 +554,13 @@ export default function App() {
                                 <div className="readout text-[32px]">{snapshot!.not_measured_in_latest.length}</div>
                                 <div className="text-[12.5px] text-ink-2 pb-1">{`of ${testsTracked} tests`}</div>
                               </div>
-                              <div className="range-track mt-3" aria-hidden="true">
+                              <div className="h-2 rounded-full bg-ink/[0.07] overflow-hidden mt-3" aria-hidden="true">
                                 <div
-                                  className="range-fill"
-                                  style={{ left: 0, right: `${100 - (testsTracked ? (snapshot!.not_measured_in_latest.length / testsTracked) * 100 : 0)}%` }}
+                                  className="h-full rounded-full bg-[var(--cap-deep)]"
+                                  style={{ width: `${testsTracked ? (snapshot!.not_measured_in_latest.length / testsTracked) * 100 : 0}%` }}
                                 />
                               </div>
-                            </Tilt>
+                            </div>
                           </div>
                         </div>
                       </>
@@ -510,7 +603,7 @@ export default function App() {
           {/* Main */}
           <main className="px-3 sm:px-6 pb-6 flex-1 [perspective:1600px]">
             {backendOffline && (
-              <div className="note note-high mb-5 text-[14px]">
+              <div className="note note-high mb-5 text-[14px]" role="alert">
                 <strong>Can't reach the LabLens server on 127.0.0.1:8000.</strong> Start it with{" "}
                 <code>uvicorn backend.main:app --reload</code>, then refresh this page.
               </div>
@@ -519,6 +612,9 @@ export default function App() {
             <AnimatePresence mode="wait" initial={false}>
               <motion.div
                 key={tab}
+                role="tabpanel"
+                id={`panel-${tab}`}
+                aria-labelledby={`tab-${tab}`}
                 initial={{ opacity: 0, y: 18, rotateX: 7 }}
                 animate={{
                   opacity: 1,
@@ -533,16 +629,80 @@ export default function App() {
                   <IngestTab
                     fixtures={fixtures}
                     registry={registry}
+                    reports={snapshot?.reports ?? []}
                     onDataChanged={refreshAll}
                     onNavigateTrends={() => setTab("trends")}
                   />
                 )}
-                {tab === "trends" && <TrendsTab snapshot={snapshot} onGoIngest={() => setTab("ingest")} />}
+                {tab === "trends" && (
+                  <Suspense
+                    fallback={
+                      <div className="flex items-center justify-center gap-2 py-12 text-[15px] font-semibold text-ink-2" role="status">
+                        <Spinner /> Loading trends…
+                      </div>
+                    }
+                  >
+                    <TrendsTab snapshot={snapshot} onGoIngest={() => setTab("ingest")} />
+                  </Suspense>
+                )}
                 {tab === "qa" && <QATab onTelemetryUpdated={refreshAll} />}
-                {tab === "telemetry" && <TelemetryTab telemetry={telemetry} />}
+                {tab === "telemetry" && <TelemetryTab telemetry={telemetry} offline={backendOffline} />}
               </motion.div>
             </AnimatePresence>
           </main>
+
+          {/* Native modal Reset Confirmation Dialog (A6 / N3 / WCAG 2.4.3 & 3.3.4) */}
+          <dialog
+            ref={resetDialogRef}
+            className="modal-dialog"
+            aria-labelledby="reset-dialog-title"
+            aria-describedby="reset-dialog-desc"
+            onClose={() => {
+              setConfirmResetOpen(false);
+              resetTriggerRef.current?.focus();
+            }}
+            onClick={(e) => {
+              if (e.target === resetDialogRef.current && !resetBusy) {
+                setConfirmResetOpen(false);
+              }
+            }}
+          >
+            <div className="sheet w-full p-6 space-y-4">
+              <h2 id="reset-dialog-title" className="h-section">
+                Delete all stored lab data?
+              </h2>
+              <p id="reset-dialog-desc" className="text-[14px] text-ink-2 leading-relaxed">
+                This permanently deletes{" "}
+                <strong>{health?.reports_count ?? 0} reports</strong>,{" "}
+                <strong>{health?.observations_count ?? 0} lab results</strong>, all staged imports, and local
+                telemetry from this machine. This action cannot be undone.
+              </p>
+              {resetError && (
+                <div className="note note-high text-[13.5px]" role="alert">
+                  {resetError}
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  ref={resetCancelRef}
+                  type="button"
+                  onClick={() => setConfirmResetOpen(false)}
+                  disabled={resetBusy}
+                  className="btn btn-ghost"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmReset}
+                  disabled={resetBusy}
+                  className="btn bg-high text-white hover:opacity-90"
+                >
+                  {resetBusy ? "Deleting…" : "Delete all data"}
+                </button>
+              </div>
+            </div>
+          </dialog>
 
           <footer className="mx-3 sm:mx-6 border-t border-line">
             <div className="py-4 flex flex-wrap items-center justify-between gap-3 text-[13px] text-ink-2">

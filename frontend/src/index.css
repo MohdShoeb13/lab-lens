@@ -236,9 +236,9 @@
     color: var(--color-ink-2);
   }
   .field:focus {
-    outline: none;
-    border-color: var(--color-blue);
-    box-shadow: 0 0 0 3px rgb(174 214 226 / 0.7);
+    outline: 3px solid var(--cap-deep);
+    outline-offset: 2px;
+    border-color: var(--cap-deep);
   }
 
   /* Pills: status chips (clinical) and tags (non-clinical). */
@@ -257,9 +257,17 @@
     background: var(--color-high-bg);
     color: var(--color-high);
   }
+  .pill-abnormal {
+    background: #f3e4f0;
+    color: #6b265c;
+  }
   .pill-low {
     background: var(--color-low-bg);
     color: var(--color-low);
+  }
+  .pill-borderline {
+    background: #f6eed6;
+    color: #6f5208;
   }
   .pill-normal {
     background: var(--color-ok-bg);
@@ -398,6 +406,20 @@
 
   .spin {
     animation: spin 0.9s linear infinite;
+  }
+
+  dialog.modal-dialog {
+    margin: auto;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    max-width: 28rem;
+    width: calc(100% - 2rem);
+    overflow: visible;
+  }
+  dialog.modal-dialog::backdrop {
+    background: rgb(56 56 66 / 0.42);
+    backdrop-filter: blur(4px);
   }
 }
 

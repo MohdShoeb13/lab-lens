@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     anthropic_model: str = "claude-3-5-haiku-latest"
     lablens_db_path: str = "data/lablens.db"
     lablens_log_level: str = "INFO"
+    lablens_allowed_origins: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173"
+    )
+
+    @property
+    def allowed_origins(self) -> set[str]:
+        return {o.strip() for o in self.lablens_allowed_origins.split(",") if o.strip()}
 
     @property
     def db_path(self) -> Path:

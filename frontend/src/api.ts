@@ -22,7 +22,12 @@ export class ApiError extends Error {
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const method = (init?.method || "GET").toUpperCase();
+  const headers = new Headers(init?.headers);
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    headers.set("X-LabLens", "1");
+  }
+  const res = await fetch(url, { ...init, headers });
   if (!res.ok) {
     let code = `HTTP_${res.status}`;
     let message = res.statusText;
@@ -63,7 +68,7 @@ export const api = {
       body: JSON.stringify({ overrides }),
     }),
   longitudinal: () => request<LongitudinalSnapshot>("/api/longitudinal"),
-  brief: () => request<GroundedAnswer>("/api/brief"),
+  brief: () => request<GroundedAnswer>("/api/brief", { method: "POST" }),
   askQa: (question: string) =>
     request<GroundedAnswer>("/api/qa", {
       method: "POST",
@@ -71,5 +76,10 @@ export const api = {
       body: JSON.stringify({ question }),
     }),
   telemetry: () => request<TelemetrySummary>("/api/telemetry"),
+  deleteReport: (reportId: string) =>
+    request<{ status: string; report_id: string; observations_deleted: number }>(
+      `/api/reports/${encodeURIComponent(reportId)}`,
+      { method: "DELETE" }
+    ),
   reset: () => request<{ status: string }>("/api/reset", { method: "POST" }),
 };

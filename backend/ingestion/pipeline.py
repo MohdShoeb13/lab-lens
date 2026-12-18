@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 import uuid
@@ -22,6 +23,20 @@ from backend.storage.repository import LabLensRepository
 logger = logging.getLogger("lablens.pipeline")
 
 
+def _safe_file_ref(filename: str) -> str:
+    """Anonymized deterministic reference so patient-named PDFs never enter telemetry or logs."""
+    digest = hashlib.sha256(filename.encode("utf-8")).hexdigest()[:10]
+    return f"doc_{digest}.pdf"
+
+
+class CommitValidationError(Exception):
+    def __init__(self, code: str, message: str, status_code: int = 422) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
 class IngestionPipeline:
     def __init__(
         self,
@@ -39,16 +54,17 @@ class IngestionPipeline:
             pdf_doc = extract_pdf_bytes(pdf_bytes, filename)
         except PDFExtractionError as exc:
             latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            file_ref = _safe_file_ref(filename)
             self.repo.record_telemetry(
                 event_type="ingest",
                 status="error",
                 provider=self.llm.name,
                 model=self.llm.model,
                 latency_ms=latency_ms,
-                warnings_count=1,
-                detail={"filename": filename, "error_code": exc.code, "message": exc.message},
+                warnings_count=0,
+                detail={"file_ref": file_ref, "error_code": exc.code},
             )
-            logger.warning("PDF extraction failed closed: %s (%s)", filename, exc.code)
+            logger.warning("PDF extraction failed closed: %s (%s)", file_ref, exc.code)
             raise
 
         redacted_text, redaction = scrub_pii(pdf_doc.combined_text)
@@ -92,7 +108,7 @@ class IngestionPipeline:
             warnings_count=needs_review,
             detail={
                 "stage_id": stage.stage_id,
-                "filename": filename,
+                "file_ref": _safe_file_ref(filename),
                 "collection_date": stage.collection_date,
                 "total_rows": stage.total_rows,
                 "auto_approved": auto_approved,
@@ -103,33 +119,57 @@ class IngestionPipeline:
         return stage
 
     def commit_staged_import(self, stage_id: str, request: CommitStageRequest) -> CommitSummary:
+        t0 = time.perf_counter()
         fetched = self.repo.get_staged_import(stage_id)
         if not fetched:
             raise KeyError(f"Staged import '{stage_id}' not found.")
         stage, redacted_text = fetched
+        if stage.status == "committed":
+            raise CommitValidationError(
+                code="ALREADY_COMMITTED",
+                message=f"Staged import '{stage_id}' has already been committed.",
+                status_code=409,
+            )
 
         override_map = {ov.row_id: ov for ov in request.overrides}
         final_rows = []
+        unapprovable: list[str] = []
         for row in stage.rows:
             if row.row_id in override_map:
-                final_rows.append(
-                    apply_human_override(
-                        existing=row,
-                        override=override_map[row.row_id],
-                        report_collection_date=stage.collection_date,
-                        source_text=redacted_text,
-                        registry=self.registry,
-                    )
+                ov = override_map[row.row_id]
+                resolved = apply_human_override(
+                    existing=row,
+                    override=ov,
+                    report_collection_date=stage.collection_date,
+                    source_text=redacted_text,
+                    registry=self.registry,
                 )
+                if ov.decision == "approved" and resolved.decision != "approved":
+                    codes = ", ".join(i.code for i in resolved.issues if i.severity == "blocking") or "UNRESOLVED"
+                    unapprovable.append(f"{resolved.raw_test_name} ({codes})")
+                final_rows.append(resolved)
             else:
                 final_rows.append(row)
 
+        if unapprovable:
+            raise CommitValidationError(
+                code="UNAPPROVABLE_ROWS",
+                message=(
+                    "Cannot approve rows with unresolved blocking issues: "
+                    + "; ".join(unapprovable)
+                    + ". Fix the assay/unit/range or skip these rows before saving."
+                ),
+                status_code=422,
+            )
+
         summary = self.repo.commit_stage(stage, final_rows)
+        commit_latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
         self.repo.record_telemetry(
             event_type="commit",
             status="ok",
             provider=stage.provider,
             model=stage.model,
+            latency_ms=commit_latency_ms,
             detail=summary.model_dump(mode="json"),
         )
         return summary

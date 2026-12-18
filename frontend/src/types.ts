@@ -87,6 +87,7 @@ export interface RowOverride {
   decision: RowDecision;
   canonical_code?: string | null;
   raw_unit?: string | null;
+  raw_ref_interval?: string | null;
 }
 
 export interface CommitSummary {
@@ -95,6 +96,7 @@ export interface CommitSummary {
   observations_inserted: number;
   observations_upgraded: number;
   observations_preserved_from_overwrite: number;
+  observations_duplicates_skipped?: number;
   observations_skipped: number;
 }
 
@@ -221,6 +223,8 @@ export interface TelemetrySummary {
   total_completion_tokens: number;
   total_pii_redactions: number;
   failed_ingests: number;
+  review_flags_count?: number;
+  citation_warnings_count?: number;
   verification_warnings_count: number;
   recent_events: Array<{
     event_id: string;

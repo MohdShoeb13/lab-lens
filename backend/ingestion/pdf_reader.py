@@ -51,6 +51,7 @@ def extract_pdf_bytes(pdf_bytes: bytes, filename: str) -> ExtractedPDFDocument:
             for idx, page in enumerate(pdf.pages, start=1):
                 txt = (page.extract_text() or "").strip()
                 pages_text.append(txt)
+                page_norm_lines = [" ".join(ln.split()) for ln in txt.splitlines() if ln.strip()]
                 extracted_tables = page.extract_tables() or []
                 for tbl in extracted_tables:
                     cleaned_rows = []
@@ -59,6 +60,17 @@ def extract_pdf_bytes(pdf_bytes: bytes, filename: str) -> ExtractedPDFDocument:
                             continue
                         cells = [(c or "").replace("\n", " ").strip() for c in row]
                         if any(cells):
+                            # Recover clipped trailing cell text from the full page text line when
+                            # pdfplumber's column boundary cuts off an overflowing last cell.
+                            if len(cells) >= 3 and cells[-1]:
+                                joined = " ".join(c for c in cells if c)
+                                prefix = joined + " "
+                                for p_line in page_norm_lines:
+                                    if p_line.startswith(prefix):
+                                        suffix = p_line[len(joined) :].strip()
+                                        if suffix:
+                                            cells[-1] = f"{cells[-1]} {suffix}"
+                                        break
                             cleaned_rows.append(" | ".join(cells))
                     if cleaned_rows:
                         tables_md.append(f"[Page {idx} Table]\n" + "\n".join(cleaned_rows))
@@ -67,7 +79,7 @@ def extract_pdf_bytes(pdf_bytes: bytes, filename: str) -> ExtractedPDFDocument:
     except Exception as exc:
         raise PDFExtractionError(
             code="CORRUPTED_PDF",
-            message=f"Could not parse PDF '{filename}': {exc}",
+            message="Could not parse the uploaded PDF. Ensure it is a valid, unencrypted PDF file.",
         ) from exc
 
     total_chars = sum(len(p) for p in pages_text)

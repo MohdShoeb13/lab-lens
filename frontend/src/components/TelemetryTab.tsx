@@ -1,16 +1,26 @@
-import React from "react";
+import React, { useState } from "react";
 import { Activity, AlertTriangle, Clock, ShieldCheck } from "lucide-react";
 import type { TelemetrySummary } from "../types";
 import { Spinner } from "../ui";
 
 interface Props {
   telemetry: TelemetrySummary | null;
+  offline?: boolean;
 }
 
-export const TelemetryTab: React.FC<Props> = ({ telemetry }) => {
+export const TelemetryTab: React.FC<Props> = ({ telemetry, offline = false }) => {
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+
   if (!telemetry) {
+    if (offline) {
+      return (
+        <div className="note note-high text-[14px]" role="alert">
+          Telemetry is unavailable while the LabLens backend is offline. Start the server and refresh to load activity.
+        </div>
+      );
+    }
     return (
-      <div className="flex items-center justify-center gap-2 py-12 text-[15px] font-semibold text-ink-2">
+      <div className="flex items-center justify-center gap-2 py-12 text-[15px] font-semibold text-ink-2" role="status">
         <Spinner /> Loading telemetry…
       </div>
     );
@@ -38,9 +48,9 @@ export const TelemetryTab: React.FC<Props> = ({ telemetry }) => {
       tone: "text-ok",
     },
     {
-      label: "Rejected files / warnings",
+      label: "Rejected / review / citation",
       icon: <AlertTriangle className="w-4 h-4" />,
-      value: `${telemetry.failed_ingests} / ${telemetry.verification_warnings_count}`,
+      value: `${telemetry.failed_ingests} / ${telemetry.review_flags_count ?? telemetry.verification_warnings_count} / ${telemetry.citation_warnings_count ?? 0}`,
       tone: "text-high",
     },
   ];
@@ -69,16 +79,17 @@ export const TelemetryTab: React.FC<Props> = ({ telemetry }) => {
       <div className="sheet overflow-hidden">
         <div className="p-6 flex flex-wrap items-end justify-between gap-3">
           <h3 className="h-section">Recent activity</h3>
-          <p className="text-[14px] text-ink-2 max-w-[60ch]">
-            Only counts, timings, token use, warnings and error codes are stored. Never names, dates of birth or
-            report text.
+          <p className="text-[14px] text-ink-2 max-w-[65ch]">
+            Only counts, timings, token use, warnings and error codes are stored. Never patient names, dates of birth
+            or filenames. Records stay in local SQLite on this machine, and raw extracted report text is cleared as
+            soon as a staged import is saved.
           </p>
         </div>
         <div className="overflow-x-auto scroll-thin">
           <table className="data-table">
             <thead>
               <tr>
-                <th className="!pl-6">Time</th>
+                <th className="!pl-6">Time (UTC)</th>
                 <th>Event</th>
                 <th>Status</th>
                 <th>Provider and model</th>
@@ -96,38 +107,60 @@ export const TelemetryTab: React.FC<Props> = ({ telemetry }) => {
                   </td>
                 </tr>
               ) : (
-                telemetry.recent_events.map((ev) => (
-                  <tr key={ev.event_id} className="hover:bg-[var(--tint)]">
-                    <td className="!pl-6 text-[12.5px] text-ink-2 whitespace-nowrap">
-                      {ev.timestamp.replace("T", " ").slice(0, 19)}
-                    </td>
-                    <td className="font-bold whitespace-nowrap">
-                      {ev.event_type === "qa"
-                        ? "Q&A"
-                        : ev.event_type.charAt(0).toUpperCase() + ev.event_type.slice(1)}
-                    </td>
-                    <td>
-                      <span
-                        className={
-                          ev.status === "ok" ? "pill pill-normal" : ev.status === "refused" ? "pill pill-low" : "pill pill-high"
-                        }
-                      >
-                        {ev.status}
-                      </span>
-                    </td>
-                    <td className="text-[12.5px] text-ink-2">
-                      {ev.provider}/{ev.model}
-                    </td>
-                    <td className="font-semibold whitespace-nowrap">{ev.latency_ms} ms</td>
-                    <td className="whitespace-nowrap">
-                      {ev.prompt_tokens} / {ev.completion_tokens}
-                    </td>
-                    <td className="font-bold text-ok">{ev.pii_redactions}</td>
-                    <td className="font-mono text-[11.5px] text-ink-2 max-w-xs truncate" title={JSON.stringify(ev.detail)}>
-                      {JSON.stringify(ev.detail)}
-                    </td>
-                  </tr>
-                ))
+                telemetry.recent_events.map((ev) => {
+                  const detailStr = JSON.stringify(ev.detail);
+                  const isExpanded = !!expandedIds[ev.event_id];
+                  return (
+                    <tr key={ev.event_id} className="hover:bg-[var(--tint)]">
+                      <td className="!pl-6 text-[12.5px] text-ink-2 whitespace-nowrap">
+                        {ev.timestamp.replace("T", " ").slice(0, 19)} UTC
+                      </td>
+                      <td className="font-bold whitespace-nowrap">
+                        {ev.event_type === "qa"
+                          ? "Q&A"
+                          : ev.event_type.charAt(0).toUpperCase() + ev.event_type.slice(1)}
+                      </td>
+                      <td>
+                        <span
+                          className={
+                            ev.status === "ok"
+                              ? "pill pill-normal"
+                              : ev.status === "refused"
+                              ? "pill pill-low"
+                              : "pill pill-high"
+                          }
+                        >
+                          {ev.status}
+                        </span>
+                      </td>
+                      <td className="text-[12.5px] text-ink-2">
+                        {ev.provider}/{ev.model}
+                      </td>
+                      <td className="font-semibold whitespace-nowrap">{ev.latency_ms} ms</td>
+                      <td className="whitespace-nowrap">
+                        {ev.prompt_tokens} / {ev.completion_tokens}
+                      </td>
+                      <td className="font-bold text-ok">{ev.pii_redactions}</td>
+                      <td className="font-mono text-[12px] text-ink-2 max-w-xs">
+                        <div className={isExpanded ? "break-all whitespace-pre-wrap" : "truncate"}>
+                          {detailStr}
+                        </div>
+                        {detailStr.length > 48 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedIds((prev) => ({ ...prev, [ev.event_id]: !prev[ev.event_id] }))
+                            }
+                            className="text-[11.5px] font-sans font-medium text-[var(--cap-deep)] underline mt-0.5 cursor-pointer"
+                            aria-expanded={isExpanded}
+                          >
+                            {isExpanded ? "Hide detail" : "Show detail"}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

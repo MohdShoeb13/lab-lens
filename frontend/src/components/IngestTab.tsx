@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   FileWarning,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Upload,
   XCircle,
 } from "lucide-react";
@@ -12,6 +13,7 @@ import { api, ApiError } from "../api";
 import type {
   CommitSummary,
   FixtureItem,
+  LongitudinalSnapshot,
   RegistryAssay,
   RowDecision,
   RowOverride,
@@ -23,6 +25,7 @@ import { FlagChip, Spinner } from "../ui";
 interface Props {
   fixtures: FixtureItem[];
   registry: RegistryAssay[];
+  reports: LongitudinalSnapshot["reports"];
   onDataChanged: () => Promise<void>;
   onNavigateTrends: () => void;
 }
@@ -30,15 +33,58 @@ interface Props {
 export const IngestTab: React.FC<Props> = ({
   fixtures,
   registry,
+  reports,
   onDataChanged,
   onNavigateTrends,
 }) => {
   const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [stage, setStage] = useState<StagedImportResponse | null>(null);
   const [overrides, setOverrides] = useState<Record<string, RowOverride>>({});
+  const [expandedSnippets, setExpandedSnippets] = useState<Record<string, boolean>>({});
   const [errorBox, setErrorBox] = useState<{ code: string; message: string } | null>(null);
   const [commitSummary, setCommitSummary] = useState<CommitSummary | null>(null);
   const [demoNotice, setDemoNotice] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<LongitudinalSnapshot["reports"][number] | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const deleteDialogRef = useRef<HTMLDialogElement>(null);
+  const deleteCancelRef = useRef<HTMLButtonElement>(null);
+  const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const dialog = deleteDialogRef.current;
+    if (!dialog) return;
+    if (deleteTarget) {
+      if (!dialog.open) dialog.showModal();
+      deleteCancelRef.current?.focus();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [deleteTarget]);
+
+  const handleConfirmDeleteReport = async () => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    setErrorBox(null);
+    try {
+      const res = await api.deleteReport(deleteTarget.report_id);
+      setDeleteTarget(null);
+      setDemoNotice(
+        `Deleted ${deleteTarget.lab_name} (${deleteTarget.collection_date}) and removed ${res.observations_deleted} ${
+          res.observations_deleted === 1 ? "result" : "results"
+        }.`
+      );
+      await onDataChanged();
+    } catch (err) {
+      setDeleteTarget(null);
+      setErrorBox({
+        code: err instanceof ApiError ? err.code : "DELETE_ERROR",
+        message: err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
 
   const initOverrides = (staged: StagedImportResponse) => {
     const map: Record<string, RowOverride> = {};
@@ -48,14 +94,14 @@ export const IngestTab: React.FC<Props> = ({
         decision: row.decision,
         canonical_code: row.canonical_code,
         raw_unit: row.raw_unit,
+        raw_ref_interval: row.raw_ref_interval ?? "",
       };
     }
     setOverrides(map);
+    setExpandedSnippets({});
   };
 
-  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const uploadFile = async (file: File) => {
     setBusy(true);
     setErrorBox(null);
     setCommitSummary(null);
@@ -69,13 +115,29 @@ export const IngestTab: React.FC<Props> = ({
       if (err instanceof ApiError) {
         setErrorBox({ code: err.code, message: err.message });
       } else {
-        setErrorBox({ code: "UPLOAD_ERROR", message: String(err) });
+        setErrorBox({ code: "UPLOAD_ERROR", message: err instanceof Error ? err.message : String(err) });
       }
       setStage(null);
       await onDataChanged();
     } finally {
       setBusy(false);
-      e.target.value = "";
+    }
+  };
+
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await uploadFile(file);
+    e.target.value = "";
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (busy) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      await uploadFile(file);
     }
   };
 
@@ -110,13 +172,25 @@ export const IngestTab: React.FC<Props> = ({
     try {
       const res = await api.loadAllDemo();
       const preserved = res.loaded.reduce((acc, x) => acc + x.observations_preserved_from_overwrite, 0);
+      const duplicates = res.loaded.reduce((acc, x) => acc + (x.observations_duplicates_skipped ?? 0), 0);
       const inserted = res.loaded.reduce((acc, x) => acc + x.observations_inserted, 0);
+      const parts = [
+        `${inserted} observations inserted`,
+        `${preserved} full-report rows protected from trend-column overwrite`,
+      ];
+      if (duplicates > 0) {
+        parts.push(`${duplicates} already up to date`);
+      }
       setDemoNotice(
-        `Loaded & committed 3 chronological synthetic reports (Jan 2024 → Oct 2024 → Jul 2026): ${inserted} observations inserted, ${preserved} full-report rows protected from trend-column overwrite.`
+        `Loaded & committed 3 chronological synthetic reports (Jan 2024 → Oct 2024 → Jul 2026): ${parts.join(", ")}.`
       );
       await onDataChanged();
     } catch (err) {
-      setErrorBox({ code: "DEMO_LOAD_ERROR", message: String(err) });
+      if (err instanceof ApiError) {
+        setErrorBox({ code: err.code, message: err.message });
+      } else {
+        setErrorBox({ code: "DEMO_LOAD_ERROR", message: err instanceof Error ? err.message : String(err) });
+      }
     } finally {
       setBusy(false);
     }
@@ -131,15 +205,32 @@ export const IngestTab: React.FC<Props> = ({
 
   const handleCommit = async () => {
     if (!stage) return;
+    // Send only rows the user actually changed. Sending untouched rows would make the server
+    // treat them as human decisions; flagged rows must stay out until someone acts on them.
+    const rowsById = new Map(stage.rows.map((r) => [r.row_id, r]));
+    const changed = Object.values(overrides).filter((ov) => {
+      const row = rowsById.get(ov.row_id);
+      return (
+        !row ||
+        ov.decision !== row.decision ||
+        (ov.canonical_code ?? null) !== row.canonical_code ||
+        (ov.raw_unit ?? "") !== row.raw_unit ||
+        (ov.raw_ref_interval ?? "") !== (row.raw_ref_interval ?? "")
+      );
+    });
     setBusy(true);
     setErrorBox(null);
     try {
-      const summary = await api.commitStage(stage.stage_id, Object.values(overrides));
+      const summary = await api.commitStage(stage.stage_id, changed);
       setCommitSummary(summary);
       setStage((prev) => (prev ? { ...prev, status: "committed" } : null));
       await onDataChanged();
     } catch (err) {
-      setErrorBox({ code: "COMMIT_ERROR", message: String(err) });
+      if (err instanceof ApiError) {
+        setErrorBox({ code: err.code, message: err.message });
+      } else {
+        setErrorBox({ code: "COMMIT_ERROR", message: err instanceof Error ? err.message : String(err) });
+      }
     } finally {
       setBusy(false);
     }
@@ -154,7 +245,62 @@ export const IngestTab: React.FC<Props> = ({
     });
   }, [stage]);
 
-  const approvedCount = Object.values(overrides).filter((o) => o.decision === "approved").length;
+  const canApproveRow = (row: StagedImportResponse["rows"][number], ov: RowOverride): boolean => {
+    const needsAssay = row.issues.some((i) => i.code === "AMBIGUOUS_ASSAY" || i.code === "UNMAPPED_ASSAY");
+    if (needsAssay && !ov.canonical_code) return false;
+    const needsUnit = row.issues.some((i) => i.code === "UNKNOWN_UNIT");
+    if (needsUnit && (!(ov.raw_unit || "").trim() || (ov.raw_unit || "").trim() === row.raw_unit.trim())) {
+      return false;
+    }
+    const needsRangeEdit = row.issues.some(
+      (i) =>
+        i.code === "UNPARSED_REFERENCE_INTERVAL" ||
+        (i.code === "MISSING_REFERENCE_INTERVAL" && i.severity === "blocking")
+    );
+    if (needsRangeEdit && (ov.raw_ref_interval ?? "").trim() === (row.raw_ref_interval ?? "").trim()) {
+      return false;
+    }
+    if (row.issues.some((i) => i.code === "UNPARSABLE_VALUE")) {
+      return false;
+    }
+    return true;
+  };
+
+  const approvedCount = stage
+    ? stage.rows.filter((row) => {
+        const ov = overrides[row.row_id];
+        return ov && ov.decision === "approved" && canApproveRow(row, ov);
+      }).length
+    : 0;
+
+  const errorTitle = (code: string): string => {
+    if (code === "UNAPPROVABLE_ROWS" || code === "ALREADY_COMMITTED" || code === "COMMIT_ERROR") {
+      return "Could not save results";
+    }
+    if (code === "LLM_PROVIDER_ERROR") {
+      return "AI extraction failed";
+    }
+    if (code === "DELETE_ERROR") {
+      return "Could not delete report";
+    }
+    return "Report rejected";
+  };
+
+  const errorFooterNote = (code: string): string => {
+    if (code === "UNREADABLE_SCANNED_PDF" || code === "CORRUPTED_PDF" || code === "EMPTY_PDF") {
+      return "Recorded in local telemetry as a failed ingest. No AI tokens were spent on it.";
+    }
+    if (code === "LLM_PROVIDER_ERROR") {
+      return "The AI provider could not complete extraction for this report.";
+    }
+    if (code === "UNAPPROVABLE_ROWS" || code === "ALREADY_COMMITTED" || code === "COMMIT_ERROR") {
+      return "No changes were saved. Fix or skip the flagged rows before trying again.";
+    }
+    if (code === "INVALID_FILE_TYPE" || code === "FILE_TOO_LARGE") {
+      return "Rejected before PDF parsing; no AI tokens were used.";
+    }
+    return "Check the error details above and try again.";
+  };
 
   return (
     <div className="space-y-5">
@@ -164,15 +310,29 @@ export const IngestTab: React.FC<Props> = ({
           <div>
             <h2 className="h-section">Upload a lab report</h2>
             <p className="text-[14px] text-ink-2 mt-2 leading-relaxed">
-              We pull the text out with <code>pdfplumber</code>, strip personal details, then check every value
-              before anything is saved.
+              We extract text locally, strip personal details, then check every value against its printed line before
+              anything is saved.
             </p>
           </div>
-          <label className="group flex-1 min-h-[180px] flex flex-col items-center justify-center text-center rounded-[22px] border-2 border-dashed border-[var(--cap)] bg-[var(--tint)] hover:bg-[color-mix(in_srgb,var(--cap)_22%,white)] px-5 py-7 cursor-pointer transition-colors focus-within:outline focus-within:outline-3 focus-within:outline-[var(--cap-deep)]">
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!busy) setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={handleDrop}
+            className={`group flex-1 min-h-[180px] flex flex-col items-center justify-center text-center rounded-[22px] border-2 border-dashed px-5 py-7 cursor-pointer transition-colors focus-within:outline focus-within:outline-3 focus-within:outline-[var(--cap-deep)] ${
+              dragging
+                ? "border-[var(--cap-deep)] bg-[color-mix(in_srgb,var(--cap)_32%,white)]"
+                : "border-[var(--cap)] bg-[var(--tint)] hover:bg-[color-mix(in_srgb,var(--cap)_22%,white)]"
+            }`}
+          >
             <span className="w-14 h-14 rounded-full bg-[var(--cap)] flex items-center justify-center mb-3 transition-transform group-hover:-translate-y-1">
               {busy ? <Spinner className="w-6 h-6 text-ink" /> : <Upload className="w-6 h-6 text-ink" />}
             </span>
-            <span className="text-[16px] font-bold">{busy ? "Reading your report…" : "Choose a PDF"}</span>
+            <span className="text-[16px] font-bold" role="status" aria-live="polite">
+              {busy ? "Reading your report…" : dragging ? "Drop PDF to upload" : "Choose or drop a PDF"}
+            </span>
             <span className="text-[13px] text-ink-2 mt-1">Scanned or damaged PDFs are rejected, never guessed.</span>
             <input type="file" accept=".pdf" onChange={handleUpload} disabled={busy} className="sr-only" />
           </label>
@@ -236,6 +396,8 @@ export const IngestTab: React.FC<Props> = ({
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           className="note note-ok flex flex-wrap items-center justify-between gap-3"
+          role="status"
+          aria-live="polite"
         >
           <div className="flex items-start gap-2.5">
             <CheckCircle2 className="w-5 h-5 text-ok shrink-0 mt-0.5" />
@@ -259,13 +421,11 @@ export const IngestTab: React.FC<Props> = ({
           <FileWarning className="w-5 h-5 text-high shrink-0 mt-0.5" />
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[15px] font-bold">Report rejected</span>
+              <span className="text-[15px] font-bold">{errorTitle(errorBox.code)}</span>
               <span className="pill bg-white text-high font-mono">{errorBox.code}</span>
             </div>
             <p className="text-[14px] mt-1">{errorBox.message}</p>
-            <p className="text-[13px] text-ink-2 mt-1">
-              Recorded in local telemetry as a failed ingest. No AI tokens were spent on it.
-            </p>
+            <p className="text-[13px] text-ink-2 mt-1">{errorFooterNote(errorBox.code)}</p>
           </div>
         </motion.div>
       )}
@@ -276,6 +436,8 @@ export const IngestTab: React.FC<Props> = ({
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           className="note note-cap flex flex-wrap items-center justify-between gap-3"
+          role="status"
+          aria-live="polite"
         >
           <div className="text-[14px] space-y-1">
             <p className="font-bold flex items-center gap-1.5">
@@ -285,6 +447,13 @@ export const IngestTab: React.FC<Props> = ({
               Added <strong className="text-ink">{commitSummary.observations_inserted}</strong>, upgraded{" "}
               <strong className="text-ink">{commitSummary.observations_upgraded}</strong>, protected from trend-column
               overwrite <strong className="text-ink">{commitSummary.observations_preserved_from_overwrite}</strong>,
+              {(commitSummary.observations_duplicates_skipped ?? 0) > 0 && (
+                <>
+                  {" "}
+                  already up to date{" "}
+                  <strong className="text-ink">{commitSummary.observations_duplicates_skipped}</strong>,
+                </>
+              )}{" "}
               skipped <strong className="text-ink">{commitSummary.observations_skipped}</strong>.
             </p>
           </div>
@@ -376,11 +545,25 @@ export const IngestTab: React.FC<Props> = ({
                             <span className="text-ok font-semibold">✓ found on page {row.source_page}</span>
                           )}
                         </div>
-                        <div
-                          className="text-[11.5px] font-mono text-ink-2 mt-1.5 truncate border-l-2 border-[var(--cap)] pl-2"
-                          title={row.evidence_snippet}
-                        >
-                          "{row.evidence_snippet}"
+                        <div className="text-[12px] font-mono text-ink-2 mt-1.5 border-l-2 border-[var(--cap)] pl-2">
+                          <div className={expandedSnippets[row.row_id] ? "break-words whitespace-pre-wrap" : "truncate"}>
+                            "{row.evidence_snippet}"
+                          </div>
+                          {row.evidence_snippet.length > 36 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedSnippets((prev) => ({
+                                  ...prev,
+                                  [row.row_id]: !prev[row.row_id],
+                                }))
+                              }
+                              aria-expanded={!!expandedSnippets[row.row_id]}
+                              className="text-[11.5px] font-sans font-medium text-[var(--cap-deep)] underline mt-0.5 cursor-pointer"
+                            >
+                              {expandedSnippets[row.row_id] ? "Hide source line" : "Show full source line"}
+                            </button>
+                          )}
                         </div>
                       </td>
 
@@ -429,11 +612,12 @@ export const IngestTab: React.FC<Props> = ({
                               <div className="pt-1.5 flex flex-wrap gap-2">
                                 {row.issues.some((i) => i.code === "AMBIGUOUS_ASSAY" || i.code === "UNMAPPED_ASSAY") && (
                                   <select
+                                    aria-label={`Test for ${row.raw_test_name}`}
                                     value={ov.canonical_code || ""}
                                     onChange={(e) =>
                                       updateOverride(row.row_id, {
                                         canonical_code: e.target.value || null,
-                                        decision: e.target.value ? "approved" : "needs_review",
+                                        decision: e.target.value ? ov.decision : "needs_review",
                                       })
                                     }
                                     className="field text-[13px] px-2.5 py-1.5"
@@ -450,15 +634,34 @@ export const IngestTab: React.FC<Props> = ({
                                 {row.issues.some((i) => i.code === "UNKNOWN_UNIT") && (
                                   <input
                                     type="text"
+                                    aria-label={`Unit for ${row.raw_test_name}`}
                                     value={ov.raw_unit || ""}
                                     onChange={(e) =>
                                       updateOverride(row.row_id, {
                                         raw_unit: e.target.value,
-                                        decision: "approved",
                                       })
                                     }
                                     placeholder="Correct unit, e.g. mmol/L"
                                     className="field text-[13px] px-2.5 py-1.5 w-48"
+                                  />
+                                )}
+
+                                {row.issues.some(
+                                  (i) =>
+                                    i.code === "UNPARSED_REFERENCE_INTERVAL" ||
+                                    (i.code === "MISSING_REFERENCE_INTERVAL" && i.severity === "blocking")
+                                ) && (
+                                  <input
+                                    type="text"
+                                    aria-label={`Reference range for ${row.raw_test_name}`}
+                                    value={ov.raw_ref_interval ?? ""}
+                                    onChange={(e) =>
+                                      updateOverride(row.row_id, {
+                                        raw_ref_interval: e.target.value,
+                                      })
+                                    }
+                                    placeholder="Range, e.g. 0 - 40 (or blank for unscored)"
+                                    className="field text-[13px] px-2.5 py-1.5 w-64"
                                   />
                                 )}
                               </div>
@@ -468,21 +671,30 @@ export const IngestTab: React.FC<Props> = ({
                       </td>
 
                       <td>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5" role="group" aria-label={`Decision for ${row.raw_test_name}`}>
                           <button
+                            type="button"
                             onClick={() => updateOverride(row.row_id, { decision: "approved" })}
-                            disabled={stage.status === "committed"}
+                            disabled={stage.status === "committed" || !canApproveRow(row, ov)}
                             aria-pressed={ov.decision === "approved"}
+                            aria-label={`Approve ${row.raw_test_name}`}
+                            title={
+                              !canApproveRow(row, ov)
+                                ? "Resolve the blocking test or unit issue before approving"
+                                : undefined
+                            }
                             className={`btn btn-sm ${
-                              ov.decision === "approved" ? "bg-ok text-white" : "btn-ghost"
+                              ov.decision === "approved" && canApproveRow(row, ov) ? "bg-ok text-white" : "btn-ghost"
                             }`}
                           >
                             Approve
                           </button>
                           <button
+                            type="button"
                             onClick={() => updateOverride(row.row_id, { decision: "rejected" })}
                             disabled={stage.status === "committed"}
                             aria-pressed={ov.decision === "rejected"}
+                            aria-label={`Skip ${row.raw_test_name}`}
                             className={`btn btn-sm ${
                               ov.decision === "rejected" ? "bg-high text-white" : "btn-ghost"
                             }`}
@@ -499,6 +711,110 @@ export const IngestTab: React.FC<Props> = ({
           </div>
         </motion.div>
       )}
+
+      {/* Saved Reports List with Single-Report Delete (N10 / B9) */}
+      {reports.length > 0 && (
+        <div className="sheet overflow-hidden">
+          <div className="p-6 pb-4 flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h2 className="h-section">Saved reports ({reports.length})</h2>
+              <p className="text-[14px] text-ink-2 mt-1">
+                Remove a single bad import without wiping the rest of your history.
+              </p>
+            </div>
+          </div>
+          <div className="overflow-x-auto scroll-thin">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th className="!pl-6">Date</th>
+                  <th>Lab and package</th>
+                  <th>Source</th>
+                  <th className="text-right !pr-6">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {reports.map((r) => (
+                  <tr key={r.report_id} className="hover:bg-[var(--tint)]">
+                    <td className="!pl-6 font-bold whitespace-nowrap">{r.collection_date}</td>
+                    <td>
+                      <div className="font-semibold">{r.lab_name}</div>
+                      <div className="text-[12.5px] text-ink-2">{r.package_name}</div>
+                    </td>
+                    <td>
+                      <span className={r.source_kind === "full_report" ? "pill pill-quiet" : "pill pill-unscored"}>
+                        {r.source_kind === "full_report" ? "Full report" : "Trend column"}
+                      </span>
+                    </td>
+                    <td className="text-right !pr-6">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          deleteTriggerRef.current = e.currentTarget;
+                          setDeleteTarget(r);
+                        }}
+                        aria-label={`Delete ${r.lab_name} report from ${r.collection_date}`}
+                        className="btn btn-ghost btn-sm text-high"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Delete
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Native modal Delete-One-Report Confirmation Dialog (N10) */}
+      <dialog
+        ref={deleteDialogRef}
+        className="modal-dialog"
+        aria-labelledby="delete-report-title"
+        aria-describedby="delete-report-desc"
+        onClose={() => {
+          setDeleteTarget(null);
+          deleteTriggerRef.current?.focus();
+        }}
+        onClick={(e) => {
+          if (e.target === deleteDialogRef.current && !deleteBusy) {
+            setDeleteTarget(null);
+          }
+        }}
+      >
+        <div className="sheet w-full p-6 space-y-4">
+          <h2 id="delete-report-title" className="h-section">
+            Delete this saved report?
+          </h2>
+          {deleteTarget && (
+            <p id="delete-report-desc" className="text-[14px] text-ink-2 leading-relaxed">
+              This removes <strong>{deleteTarget.lab_name}</strong> ({deleteTarget.package_name}) dated{" "}
+              <strong>{deleteTarget.collection_date}</strong> and its observations. Any earlier preserved version for
+              those dates will automatically be restored.
+            </p>
+          )}
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              ref={deleteCancelRef}
+              type="button"
+              onClick={() => setDeleteTarget(null)}
+              disabled={deleteBusy}
+              className="btn btn-ghost"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirmDeleteReport}
+              disabled={deleteBusy}
+              className="btn bg-high text-white hover:opacity-90"
+            >
+              {deleteBusy ? "Deleting…" : "Delete report"}
+            </button>
+          </div>
+        </div>
+      </dialog>
     </div>
   );
 };

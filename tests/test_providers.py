@@ -27,7 +27,7 @@ def test_strip_json_fences_handles_markdown_and_prose():
 def test_openrouter_fallback_on_429_and_records_winning_model(monkeypatch: pytest.MonkeyPatch):
     calls: list[str] = []
 
-    def fake_post(url, headers=None, json=None, timeout=None):  # noqa: A002
+    def fake_post(self, url, headers=None, json=None, timeout=None, **kwargs):  # noqa: A002
         model = json["model"]
         calls.append(model)
         if model == "model-a:free":
@@ -45,7 +45,7 @@ def test_openrouter_fallback_on_429_and_records_winning_model(monkeypatch: pytes
         }
         return httpx.Response(200, json=body)
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
 
     provider = OpenRouterProvider(
         api_key="test-key",
@@ -56,6 +56,8 @@ def test_openrouter_fallback_on_429_and_records_winning_model(monkeypatch: pytes
     assert calls == ["model-a:free", "model-b:free"]
     assert res.provider == "openrouter"
     assert res.model == "model-b:free"
+    # Shared provider.model must NOT be mutated across concurrent requests (R2)
+    assert provider.model == "model-a:free"
     assert res.prompt_tokens == 111
     assert res.completion_tokens == 22
     assert res.data.lab_name == "Apex"
@@ -64,7 +66,7 @@ def test_openrouter_fallback_on_429_and_records_winning_model(monkeypatch: pytes
 def test_openrouter_retries_once_on_invalid_json(monkeypatch: pytest.MonkeyPatch):
     attempt = {"n": 0}
 
-    def fake_post(url, headers=None, json=None, timeout=None):  # noqa: A002
+    def fake_post(self, url, headers=None, json=None, timeout=None, **kwargs):  # noqa: A002
         attempt["n"] += 1
         if attempt["n"] == 1:
             content = "not valid json"
@@ -79,7 +81,7 @@ def test_openrouter_retries_once_on_invalid_json(monkeypatch: pytest.MonkeyPatch
             },
         )
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
     provider = OpenRouterProvider(api_key="test-key", model="model-a:free")
     res = provider.extract_report("dummy")
     assert attempt["n"] == 2
