@@ -37,7 +37,7 @@ PDF Upload ──► pdfplumber (fails closed on scanned/corrupt PDF -> HTTP 422
            ──► Deterministic Longitudinal Analytics Engine
                  └─ Persistent flags, counterfactual interval-drift audit, assay splits, "not measured in latest"
            ──► React/TS UI + Grounded Doctor-Prep Brief & Q&A
-                 ├─ Post-generation citation verifier + deterministic non-diagnostic refusal guardrail
+                 ├─ Post-generation citation verifier + first-layer keyword refusal guardrail
                  └─ Local SQLite System Health & Telemetry Tab (latency, tokens, PII redactions, fail-closed errors)
 ```
 
@@ -93,7 +93,7 @@ OPENROUTER_FALLBACK_MODELS=google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:
 ## Verification: Unit Tests & Golden Eval Harness
 
 ```powershell
-# Run fast unit + provider + API integration suite (11 tests, ~1s, zero API keys)
+# Run fast unit + verifier + security + API integration suite (105 tests, ~6s, zero API keys)
 .\.venv\Scripts\python -m pytest -v
 
 # Run 12-case Golden Evaluation Harness and regenerate evals/latest_report.md
@@ -121,3 +121,12 @@ Latest golden eval results are recorded in [evals/latest_report.md](./evals/late
 2. **Regex PII scrubbing is heuristic** — covers labeled fields (Patient Name, Phone, Email, DOB, Doctor, Accession ID) cleanly on structured headers, but free-form narrative notes could contain unlabeled names (next step: local NER pass like Presidio/spaCy).
 3. **Graded reference ranges** currently parse `;`-delimited bands; multi-line tabular graded legends (e.g., separate risk tables on page 4) would need multi-block table linking.
 4. **SQLite single-writer storage** — clean for local single-user use; repository layer is isolated in `backend/storage/repository.py` for straightforward Postgres migration.
+
+---
+
+## AI-Assisted Engineering & Review Trail
+
+- **AI Usage Summary:** [AI_USAGE.md](./AI_USAGE.md) — tools/models used, human vs. AI ownership, concrete AI bugs caught, and verification results.
+- **4-Pass Adversarial Code Review:** [REVIEW.md](./REVIEW.md) — full audit (`B1–B10`, `S1–S5`, `N1–N15`) expanding tests from `11` → `105`.
+- **Agent Instructions & Configs:** [AGENTS.md](./AGENTS.md), [CLAUDE.md](./CLAUDE.md), [.claude/settings.json](./.claude/settings.json), [.agents/README.md](./.agents/README.md), [.mcp.json](./.mcp.json).
+- **Redacted Session Histories:** [docs/ai-sessions/](./docs/ai-sessions/README.md).

@@ -1,0 +1,34 @@
+{
+  "$comment": "Sanitized manifest of MCP servers, plugins, and agent tool integrations active during LabLens development (zero credentials/tokens).",
+  "mcpServers": {
+    "context7": {
+      "source": "claude-plugins-official (context7@claude-plugins-official)",
+      "purpose": "Fetch up-to-date documentation for FastAPI, Pydantic v2, Recharts, React 19, and @react-three/fiber during implementation and UI redesign."
+    }
+  },
+  "agentPluginsAndBuiltins": {
+    "antigravity_browser": {
+      "purpose": "Built-in headless/webview browser agent used to inspect the Damco challenge page, verify live localhost:5173 UI flows, check console errors, and test desktop (1440x900) and mobile (375x812) layouts."
+    },
+    "frontend-design": {
+      "source": "claude-plugins-official (frontend-design@claude-plugins-official)",
+      "purpose": "Clinical-glass visual design direction and 3D sample-rack UI restyle (commit 7c73ef5)."
+    },
+    "codex": {
+      "source": "openai/codex-plugin-cc",
+      "purpose": "Cross-model verification / plugin configured in ~/.claude/settings.json."
+    },
+    "gmail": {
+      "source": "Google Antigravity gmail plugin",
+      "purpose": "Read Damco challenge emails/requirements and manage submission drafts."
+    },
+    "git_and_github_cli": {
+      "purpose": "Un-squashed commit history, diff inspection, and pushing to github.com/MohdShoeb13/lab-lens."
+    }
+  },
+  "runtimeAppIntegrations": {
+    "openrouter": {
+      "purpose": "Optional external LLM adapter (default runtime stays zero-key mock; live evals verified on nvidia/nemotron-3.5-super-vl:free with ordered fallback via .env)."
+    }
+  }
+}
